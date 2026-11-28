@@ -393,7 +393,7 @@ def sanitize_fts_query(query: str) -> str:
         return ""
     meaningful = [tok for tok in tokens if tok not in STOP_WORDS and len(tok) >= 2]
     chosen = meaningful or tokens
-    deduped = list(dict.fromkeys(chosen))
+    deduped = list(dict.fromkeys(chosen))[:64]
     return " OR ".join(f'"{token}"' for token in deduped)
 
 
@@ -520,6 +520,8 @@ class HybridSearchIndex:
             alias="d", publication=publication, since_ms=since_ms, doc_types=doc_types,
         )
         where_sql = f"search_fts MATCH ?{f' AND {where_extra}' if where_extra else ''}"
+        # search_fts has 4 columns: (doc_id UNINDEXED, publication, subject, text).
+        # FTS5 bm25() expects one weight per column including UNINDEXED columns.
         rows = self._conn.execute(
             f"""
             SELECT d.doc_id, d.doc_type, d.message_id, d.publication, d.subject, d.text,
@@ -527,7 +529,7 @@ class HybridSearchIndex:
             FROM search_fts
             JOIN search_docs d ON d.doc_id = search_fts.doc_id
             WHERE {where_sql}
-            ORDER BY bm25(search_fts, 2.0, 1.5, 1.0) ASC, d.internal_date DESC
+            ORDER BY bm25(search_fts, 0.0, 2.0, 1.5, 1.0) ASC, d.internal_date DESC
             LIMIT ?
             """,
             [fts_query, *extra_params, pool_size],

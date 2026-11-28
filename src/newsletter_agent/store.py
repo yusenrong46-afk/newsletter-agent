@@ -27,7 +27,7 @@ from typing import Any, TextIO
 from . import config
 
 DATABASE_NAME = "newsletter.db"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 LEGACY_JSON_FILES = ("metadata_cache.json", "classification_cache.json", "checkpoint.json",
                      "briefing_checkpoint.json")
 # A checkpoint's listing query reaches one day past its window, so keep two days of margin.
@@ -75,10 +75,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
     tokenize='porter unicode61'
 );
 CREATE TABLE IF NOT EXISTS search_embeddings (
-    doc_id TEXT PRIMARY KEY,
+    doc_id TEXT NOT NULL,
     model TEXT NOT NULL,
     dims INTEGER NOT NULL,
-    vector BLOB NOT NULL
+    vector BLOB NOT NULL,
+    PRIMARY KEY (doc_id, model)
 );
 """
 
@@ -206,10 +207,8 @@ class InventoryStore:
             connection.execute("PRAGMA synchronous = FULL")
             tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version != SCHEMA_VERSION or not (set(TABLES) | set(SEARCH_TABLES)) <= tables:
-                connection.executescript(SCHEMA)
-                connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-                connection.commit()
+            if version < SCHEMA_VERSION or not (set(TABLES) | set(SEARCH_TABLES)) <= tables:
+                self._migrate_schema(connection, version)
         except sqlite3.DatabaseError:
             connection.close()
             raise
@@ -218,6 +217,45 @@ class InventoryStore:
             if sidecar.exists():
                 os.chmod(sidecar, 0o600)
         return connection
+
+    @staticmethod
+    def _migrate_schema(connection: sqlite3.Connection, version: int) -> None:
+        """Create missing tables and atomically upgrade search_embeddings from single to composite PK."""
+        connection.executescript(SCHEMA)
+        pk_cols = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(search_embeddings)")
+            if row[5] > 0
+        }
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            if pk_cols != {"doc_id", "model"}:
+                connection.execute("DROP TABLE IF EXISTS search_embeddings_v3")
+                connection.execute(
+                    """
+                    CREATE TABLE search_embeddings_v3 (
+                        doc_id TEXT NOT NULL,
+                        model TEXT NOT NULL,
+                        dims INTEGER NOT NULL,
+                        vector BLOB NOT NULL,
+                        PRIMARY KEY (doc_id, model)
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO search_embeddings_v3 (doc_id, model, dims, vector)
+                    SELECT doc_id, model, dims, vector FROM search_embeddings
+                    """
+                )
+                connection.execute("DROP TABLE search_embeddings")
+                connection.execute("ALTER TABLE search_embeddings_v3 RENAME TO search_embeddings")
+            if version < SCHEMA_VERSION:
+                connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
 
     def _is_empty(self) -> bool:
         return not any(self._connection.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in TABLES)
@@ -329,10 +367,12 @@ class InventoryStore:
                 "SELECT doc_id FROM search_docs WHERE internal_date > 0 AND internal_date < ?", (cutoff,))
         ]
         if old_docs:
-            placeholders = ",".join("?" for _ in old_docs)
-            self._connection.execute(f"DELETE FROM search_fts WHERE doc_id IN ({placeholders})", old_docs)
-            self._connection.execute(f"DELETE FROM search_embeddings WHERE doc_id IN ({placeholders})", old_docs)
-            self._connection.execute(f"DELETE FROM search_docs WHERE doc_id IN ({placeholders})", old_docs)
+            for start in range(0, len(old_docs), 500):
+                batch = old_docs[start:start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                self._connection.execute(f"DELETE FROM search_fts WHERE doc_id IN ({placeholders})", batch)
+                self._connection.execute(f"DELETE FROM search_embeddings WHERE doc_id IN ({placeholders})", batch)
+                self._connection.execute(f"DELETE FROM search_docs WHERE doc_id IN ({placeholders})", batch)
         self._connection.commit()
         return removed
 

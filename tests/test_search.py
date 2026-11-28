@@ -82,6 +82,9 @@ def test_vector_pack_unpack_roundtrip_and_cosine():
 @pytest.mark.parametrize("nasty", [
     'what\'s "new" in C++ (4.0)?',
     "AND OR NOT NEAR/3 -hyphen:colon*star",
+    "publication:Byte NEAR(foo bar, 2) ^caret",
+    "null\x00byte\x00test",
+    " ".join(f"tok{i}" for i in range(1200)),
     '"""unbalanced quotes',
     "   ",
     "!!! ??? ---",
@@ -113,6 +116,34 @@ def test_upsert_is_idempotent_and_does_not_duplicate_fts_rows(tmp_path):
         assert index.count_documents() == len(docs)
         fts_count = store.connection.execute("SELECT COUNT(*) FROM search_fts").fetchone()[0]
         assert fts_count == len(docs)
+    finally:
+        store.close()
+
+
+def test_fts5_bm25_weights_publication_above_subject_above_text(tmp_path):
+    store = InventoryStore(tmp_path / "inventory")
+    try:
+        index = HybridSearchIndex(store)
+        docs = [
+            SearchDocument(
+                doc_id="match:text", doc_type="briefing_bullet", message_id="m1",
+                publication="Alpha News", subject="General roundup", text="Mentions zephyr briefly",
+                received="2026-06-01", internal_date=NOW_MS,
+            ),
+            SearchDocument(
+                doc_id="match:subject", doc_type="briefing_bullet", message_id="m2",
+                publication="Beta News", subject="Zephyr release", text="General commentary here",
+                received="2026-06-01", internal_date=NOW_MS,
+            ),
+            SearchDocument(
+                doc_id="match:pub", doc_type="briefing_bullet", message_id="m3",
+                publication="Zephyr Weekly", subject="General roundup", text="General commentary here",
+                received="2026-06-01", internal_date=NOW_MS,
+            ),
+        ]
+        index.upsert_documents(docs, embedder=OfflineEmbedder())
+        hits = index.search("zephyr", mode="lexical", now_ms=NOW_MS)
+        assert [hit.doc_id for hit in hits] == ["match:pub", "match:subject", "match:text"]
     finally:
         store.close()
 
@@ -175,7 +206,35 @@ def test_openai_embedder_batches_and_normalizes_over_real_sdk():
     assert requests[0]["model"] == EMBEDDING_MODEL and requests[0]["dimensions"] == EMBEDDING_DIMS
 
 
-def test_schema_v1_migrates_cleanly_to_v2_without_losing_data(tmp_path):
+def test_multiple_embedding_models_coexist_without_overwriting(tmp_path):
+    class SecondModelEmbedder:
+        model_name = "alt-embed-v1"
+        dimensions = 4
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+    store = InventoryStore(tmp_path / "inventory")
+    try:
+        index = HybridSearchIndex(store)
+        docs = sample_docs()
+        offline = OfflineEmbedder()
+        alt = SecondModelEmbedder()
+
+        index.upsert_documents(docs, embedder=offline)
+        assert index.ensure_embeddings(alt) == len(docs)
+        # Re-checking either model must find 0 missing embeddings (no overwrite/thrashing)
+        assert index.ensure_embeddings(offline) == 0
+        assert index.ensure_embeddings(alt) == 0
+        assert index.stored_embedding_models() == {
+            offline.model_name: len(docs),
+            alt.model_name: len(docs),
+        }
+    finally:
+        store.close()
+
+
+def test_schema_v1_migrates_cleanly_to_v3_without_losing_data(tmp_path):
     directory = tmp_path / "inventory"
     directory.mkdir()
     db_path = directory / DATABASE_NAME
@@ -193,10 +252,60 @@ def test_schema_v1_migrates_cleanly_to_v2_without_losing_data(tmp_path):
     store = InventoryStore(directory)
     try:
         assert "m1" in store.metadata
-        assert store.connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert store.connection.execute("PRAGMA user_version").fetchone()[0] == 3
         index = HybridSearchIndex(store)
         assert index.upsert_documents(sample_docs()[:1], embedder=OfflineEmbedder()) == 1
         assert index.count_documents() == 1
+    finally:
+        store.close()
+
+
+def test_schema_v2_migrates_embeddings_pk_to_v3_preserving_vectors(tmp_path):
+    directory = tmp_path / "inventory"
+    directory.mkdir()
+    db_path = directory / DATABASE_NAME
+    conn = sqlite3.connect(db_path)
+    conn.executescript("""
+        CREATE TABLE metadata (id TEXT PRIMARY KEY, internal_date INTEGER NOT NULL, record TEXT NOT NULL);
+        CREATE TABLE classifications (key TEXT PRIMARY KEY, message_id TEXT NOT NULL, result TEXT NOT NULL);
+        CREATE TABLE kv (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE search_docs (
+            doc_id TEXT PRIMARY KEY, doc_type TEXT NOT NULL, message_id TEXT NOT NULL,
+            publication TEXT NOT NULL, subject TEXT NOT NULL, text TEXT NOT NULL,
+            received TEXT NOT NULL, internal_date INTEGER NOT NULL, briefing_date TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE search_fts USING fts5(doc_id UNINDEXED, publication, subject, text);
+        CREATE TABLE search_embeddings (
+            doc_id TEXT PRIMARY KEY, model TEXT NOT NULL, dims INTEGER NOT NULL, vector BLOB NOT NULL
+        );
+        PRAGMA user_version = 2;
+    """)
+    vec = pack_vector([1.0, 0.0, 0.0, 0.0])
+    conn.execute(
+        "INSERT INTO search_docs VALUES ('d1', 'briefing_bullet', 'm1', 'Pub', 'Subj', 'Text', '2026-06-01', 1000, '')"
+    )
+    conn.execute("INSERT INTO search_embeddings VALUES ('d1', 'offline-ngram-v1', 4, ?)", (vec,))
+    conn.commit()
+    conn.close()
+
+    store = InventoryStore(directory)
+    try:
+        assert store.connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        pk_cols = {
+            row[1]
+            for row in store.connection.execute("PRAGMA table_info(search_embeddings)")
+            if row[5] > 0
+        }
+        assert pk_cols == {"doc_id", "model"}
+        # Existing v2 row preserved, and a second model can now be inserted for the same doc_id
+        store.connection.execute(
+            "INSERT INTO search_embeddings VALUES ('d1', 'text-embedding-3-small', 4, ?)", (vec,)
+        )
+        store.connection.commit()
+        assert HybridSearchIndex(store).stored_embedding_models() == {
+            "offline-ngram-v1": 1,
+            "text-embedding-3-small": 1,
+        }
     finally:
         store.close()
 
@@ -216,6 +325,8 @@ def test_store_prune_removes_expired_search_documents(tmp_path):
 
         store.prune(NOW_MS, retention_days=180)
         assert index.count_documents() == 1
+        assert store.connection.execute("SELECT COUNT(*) FROM search_fts").fetchone()[0] == 1
+        assert store.connection.execute("SELECT COUNT(*) FROM search_embeddings").fetchone()[0] == 1
         assert index.search("Ancient archived", mode="hybrid", now_ms=NOW_MS) == []
         assert index.search("river otters", mode="hybrid", now_ms=NOW_MS)[0].doc_id == fresh.doc_id
     finally:
@@ -266,6 +377,59 @@ def test_extractors_only_index_privacy_safe_fields():
     assert {d.doc_type for d in b_docs} == {"briefing_bullet", "top_story"}
 
 
+def test_demo_pipeline_never_writes_raw_email_body_to_search_index_or_db(tmp_path):
+    import asyncio
+    import base64
+
+    from newsletter_agent import config
+    from newsletter_agent.briefing import run_briefing
+    from newsletter_agent.demo import OfflineModel, build_demo_mailbox, demo_gmail_client
+    from newsletter_agent.inventory import run_inventory
+    from newsletter_agent.scan import InventoryOptions
+
+    sentinel = "RAW_BODY_SENTINEL_NEVER_ON_DISK_987654321"
+    moment = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    mailbox = build_demo_mailbox(moment)
+    injected = False
+    for msg in mailbox.messages_by_id.values():
+        parts = msg.get("payload", {}).get("parts") or []
+        if parts and parts[0].get("body", {}).get("data"):
+            raw = base64.urlsafe_b64decode(parts[0]["body"]["data"] + "===").decode("utf-8")
+            updated = raw + f"\n\nSecond paragraph secret token: {sentinel}"
+            parts[0]["body"]["data"] = base64.urlsafe_b64encode(updated.encode("utf-8")).decode("ascii")
+            injected = True
+            break
+    assert injected is True
+
+    inv_dir = tmp_path / "inventory"
+    brief_dir = tmp_path / "briefings"
+    brief_dir.mkdir(mode=0o700, parents=True)
+
+    async def run():
+        store = InventoryStore(inv_dir)
+        briefing_store = InventoryStore(inv_dir, checkpoint_name="briefing_checkpoint.json")
+        model = OfflineModel()
+        try:
+            async with demo_gmail_client(mailbox) as gmail:
+                await run_inventory(
+                    gmail, InventoryOptions(days=90, approved=True, quiet=True),
+                    store, openai_factory=lambda: model, now=moment, demo=True,
+                )
+                await run_briefing(
+                    gmail, briefing_store, dict(config.DEFAULT_CONFIG["briefing"]), brief_dir,
+                    openai_factory=lambda: model, approved=True, now=moment, demo=True, remember=False,
+                )
+        finally:
+            briefing_store.close()
+            store.close()
+
+    asyncio.run(run())
+    for suffix in ("", "-wal"):
+        db_file = inv_dir / f"{DATABASE_NAME}{suffix}"
+        if db_file.exists():
+            assert sentinel.encode("utf-8") not in db_file.read_bytes()
+
+
 def test_cli_search_command_json_and_empty_index(tmp_path, capsys):
     # Empty home returns exit code 1 with guidance
     assert cli.main(["search", "otters"]) == 1
@@ -285,3 +449,4 @@ def test_cli_search_command_json_and_empty_index(tmp_path, capsys):
 
     assert cli.main(["search", "river otters", "--days", "0"]) == 1
     assert "--days must be at least 1" in capsys.readouterr().err
+

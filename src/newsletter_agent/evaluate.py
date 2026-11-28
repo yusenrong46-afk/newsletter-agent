@@ -786,7 +786,9 @@ def render_retrieval_html(retrieval: dict | None) -> str:
 <th class="num">MRR</th><th class="num">Lexical Qs</th><th class="num">Semantic Qs</th>
 <th class="num">Hybrid Qs</th></tr></thead><tbody>{rows}</tbody></table></div>
 <p class="muted small">Embedder: {escape(retrieval['embedder'])} over {retrieval['documents']} synthetic
-briefing bullets and subjects. Hybrid RRF fuses FTS5 BM25 and dense cosine ranks.</p>
+briefing bullets and subjects. Hybrid RRF fuses FTS5 BM25 and dense cosine ranks. Note: the offline
+stand-in embedder includes lightweight domain concept clusters for zero-key CI and demo runs; treat
+this small synthetic set as a regression check rather than a general retrieval benchmark.</p>
 """
 
 
@@ -794,15 +796,16 @@ def render_chat_tools_html(chat_tools: dict | None) -> str:
     if not chat_tools:
         return ""
     return f"""
-<h2>Chat agent tool selection</h2>
+<h2>Chat agent tool selection (offline router)</h2>
 <div class="cards">
   {card(percent(chat_tools['tool_accuracy']), 'tool-selection accuracy')}
   {card(percent(chat_tools['arg_accuracy']), 'argument extraction accuracy')}
   {card(percent(chat_tools['valid_tool_rate']), 'valid declared tool calls')}
   {card(chat_tools['cases'], 'agent routing cases')}
 </div>
-<p class="muted small">Tests routing across all four read-only tools (inventory overview, publication list,
-hybrid briefing search, and Gmail summarization) plus prompt-injection resistance.</p>
+<p class="muted small">Tests deterministic offline routing (used by <code>ui --demo</code>) across all four
+read-only tools plus prompt-injection resistance. Live <code>chat</code> and <code>ui</code> use the
+configured OpenAI model for tool selection.</p>
 """
 
 
