@@ -460,7 +460,7 @@ async def execute_tool_stream(
                         "inventory_generated_at": report["run"]["report_generated_at"],
                     }
                 else:
-                    approval_id = f"apr_{uuid.uuid4().hex[:12]}"
+                    approval_id = f"apr_{uuid.uuid4().hex}"
                     pub_label = arguments.get("publication") or str(
                         arguments.get("category", "editorial_newsletter")
                     ).replace("_", " ")
@@ -479,8 +479,12 @@ async def execute_tool_stream(
                         "estimated_tokens": min(CHAT_SUMMARY_BUDGET.max_tokens, len(issues) * 1800),
                     }
                     pending_approval = request_approval(request_event) if request_approval is not None else None
-                    yield request_event
-                    approved = bool(await pending_approval) if pending_approval is not None else False
+                    try:
+                        yield request_event
+                        approved = bool(await pending_approval) if pending_approval is not None else False
+                    finally:
+                        if isinstance(pending_approval, asyncio.Future) and not pending_approval.done():
+                            pending_approval.cancel()
                     yield {"type": "approval_resolved", "approval_id": approval_id, "approved": approved}
                     if not approved:
                         output = {"result": "The user declined. Nothing was read or sent."}
@@ -602,34 +606,41 @@ async def stream_demo_agent_turn(
     Routes questions to the real local tools, pauses for inline approval on
     `summarize_newsletters`, and streams a grounded answer with citations.
     """
+    turn_start = len(conversation)
     conversation.append({"role": "user", "content": question})
-    tool_name, arguments = plan_offline_tool_call(question, known_publication_names(report))
-    call_id = f"call_{uuid.uuid4().hex[:10]}"
-    yield {"type": "tool_call", "call_id": call_id, "name": tool_name, "arguments": arguments}
+    finished = False
+    try:
+        tool_name, arguments = plan_offline_tool_call(question, known_publication_names(report))
+        call_id = f"call_{uuid.uuid4().hex[:10]}"
+        yield {"type": "tool_call", "call_id": call_id, "name": tool_name, "arguments": arguments}
 
-    tool_output: dict[str, Any] = {}
-    async for event in execute_tool_stream(
-        call_id, tool_name, arguments,
-        report=report, search_index=search_index,
-        request_approval=request_approval, summarize_fn=summarize_fn, now=now,
-    ):
-        if event["type"] == "tool_result":
-            tool_output = event["output"]
-        yield event
+        tool_output: dict[str, Any] = {}
+        async for event in execute_tool_stream(
+            call_id, tool_name, arguments,
+            report=report, search_index=search_index,
+            request_approval=request_approval, summarize_fn=summarize_fn, now=now,
+        ):
+            if event["type"] == "tool_result":
+                tool_output = event["output"]
+            yield event
 
-    answer = format_demo_answer(tool_name, arguments, tool_output)
-    citations = deduplicate_citations(extract_citations(tool_name, tool_output))
-    for chunk in _chunk_text(answer):
-        yield {"type": "token", "delta": chunk}
-        await asyncio.sleep(0)
+        answer = format_demo_answer(tool_name, arguments, tool_output)
+        citations = deduplicate_citations(extract_citations(tool_name, tool_output))
+        for chunk in _chunk_text(answer):
+            yield {"type": "token", "delta": chunk}
+            await asyncio.sleep(0)
 
-    conversation.append({"role": "assistant", "content": answer})
-    yield {
-        "type": "done",
-        "answer": answer,
-        "citations": citations,
-        "usage": {"model_calls": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
-    }
+        conversation.append({"role": "assistant", "content": answer})
+        finished = True
+        yield {
+            "type": "done",
+            "answer": answer,
+            "citations": citations,
+            "usage": {"model_calls": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+        }
+    finally:
+        if not finished:
+            del conversation[turn_start:]
 
 
 async def stream_agent_turn(
@@ -643,11 +654,18 @@ async def stream_agent_turn(
     summarize_fn: SummarizeFn = summarize_with_gmail,
     now: datetime | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    """Live async streaming agent turn using OpenAI Responses API + real local tools."""
+    """Live async streaming agent turn using OpenAI Responses API + real local tools.
+
+    The turn is all-or-nothing in `conversation`: if it does not reach a final answer (the
+    user pressed Stop, the client disconnected, the stream failed, or anything raised), every
+    item it added is removed. A dangling `function_call` without its output would make the
+    Responses API reject all later turns in the session.
+    """
     turn_start = len(conversation)
     conversation.append({"role": "user", "content": question})
     citations: list[dict[str, str]] = []
     usage = {"model_calls": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    finished = False
 
     try:
         for _ in range(MAX_TOOL_ROUNDS):
@@ -669,13 +687,16 @@ async def stream_agent_turn(
             if hasattr(created, "__aiter__"):
                 async for event in created:
                     ev_type = getattr(event, "type", "")
-                    if ev_type == "response.output_text.delta":
+                    if ev_type in ("response.output_text.delta", "response.refusal.delta"):
                         delta = getattr(event, "delta", "")
                         if delta:
                             streamed_text += delta
                             yield {"type": "token", "delta": delta}
-                    elif ev_type == "response.completed":
+                    elif ev_type in ("response.completed", "response.incomplete"):
                         response_obj = getattr(event, "response", None)
+                    elif ev_type in ("response.failed", "error"):
+                        yield {"type": "error", "message": "The model request failed. Please try again."}
+                        return
             else:
                 response_obj = created
 
@@ -695,9 +716,12 @@ async def stream_agent_turn(
             if not calls:
                 final_text = streamed_text or (getattr(response_obj, "output_text", "") if response_obj else "")
                 final_text = final_text or "(No answer was returned.)"
+                if getattr(response_obj, "status", None) == "incomplete":
+                    final_text += "\n\n(The answer was cut short by the output limit.)"
                 if not streamed_text:
                     for chunk in _chunk_text(final_text):
                         yield {"type": "token", "delta": chunk}
+                finished = True
                 yield {
                     "type": "done",
                     "answer": final_text,
@@ -710,18 +734,25 @@ async def stream_agent_turn(
                 try:
                     arguments = json.loads(call.arguments)
                 except (json.JSONDecodeError, TypeError):
-                    arguments = {}
-                yield {"type": "tool_call", "call_id": call.call_id, "name": call.name, "arguments": arguments}
-                tool_output: dict[str, Any] = {}
-                async for ev in execute_tool_stream(
-                    call.call_id, call.name, arguments,
-                    report=report, search_index=search_index,
-                    request_approval=request_approval, summarize_fn=summarize_fn, now=now,
-                ):
-                    if ev["type"] == "tool_result":
-                        tool_output = ev["output"]
-                        citations.extend(extract_citations(call.name, tool_output))
-                    yield ev
+                    arguments = None
+                if not isinstance(arguments, dict):
+                    # Never run a tool (least of all a paid one) on guessed defaults.
+                    yield {"type": "tool_call", "call_id": call.call_id, "name": call.name, "arguments": {}}
+                    tool_output: dict[str, Any] = {"error": "Tool arguments were not a valid JSON object."}
+                    yield {"type": "tool_result", "call_id": call.call_id, "name": call.name,
+                           "output": tool_output, "duration_ms": 0}
+                else:
+                    yield {"type": "tool_call", "call_id": call.call_id, "name": call.name, "arguments": arguments}
+                    tool_output = {}
+                    async for ev in execute_tool_stream(
+                        call.call_id, call.name, arguments,
+                        report=report, search_index=search_index,
+                        request_approval=request_approval, summarize_fn=summarize_fn, now=now,
+                    ):
+                        if ev["type"] == "tool_result":
+                            tool_output = ev["output"]
+                            citations.extend(extract_citations(call.name, tool_output))
+                        yield ev
                 conversation.append({
                     "type": "function_call_output",
                     "call_id": call.call_id,
@@ -729,11 +760,14 @@ async def stream_agent_turn(
                 })
 
         stopped = "I stopped after several tool calls without a final answer. Please try a narrower question."
+        finished = True
         yield {"type": "token", "delta": stopped}
         yield {"type": "done", "answer": stopped, "citations": deduplicate_citations(citations), "usage": usage}
     except OpenAIError as error:
-        del conversation[turn_start:]
         yield {"type": "error", "message": f"OpenAI request failed: {type(error).__name__}"}
+    finally:
+        if not finished:
+            del conversation[turn_start:]
 
 
 def run_chat() -> int:

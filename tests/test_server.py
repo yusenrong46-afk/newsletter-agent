@@ -31,15 +31,22 @@ def parse_sse(text: str) -> list[tuple[str, dict]]:
     return events
 
 
+LOCAL_URL = "http://127.0.0.1:8765"
+
+
 def test_demo_rest_endpoints_and_security_headers():
     app = create_app(mode="demo", now=FIXED_NOW)
-    with TestClient(app) as client:
+    with TestClient(app, base_url=LOCAL_URL) as client:
         status = client.get("/api/status")
         assert status.status_code == 200
         assert status.headers["x-content-type-options"] == "nosniff"
         assert status.headers["x-frame-options"] == "DENY"
         assert status.headers["referrer-policy"] == "no-referrer"
         assert status.headers["cache-control"] == "no-store"
+        csp = status.headers["content-security-policy"]
+        assert "script-src 'self'" in csp
+        assert "frame-ancestors 'none'" in csp
+        assert "object-src 'none'" in csp
         body = status.json()
         assert body["mode"] == "demo"
         assert body["has_inventory"] is True and body["has_briefing"] is True
@@ -67,20 +74,36 @@ def test_demo_rest_endpoints_and_security_headers():
         assert sem.status_code == 200
         assert any(hit["publication"] == "The Quiet Ledger" for hit in sem.json()["results"])
 
-        # Bad search params
+        # Bad search params & unknown API path
         assert client.get("/api/search", params={"q": "x", "mode": "bogus"}).status_code == 400
         assert client.get("/api/search", params={"q": "x", "days": "0"}).status_code == 400
+        assert client.get("/api/search", params={"q": "x" * 600}).status_code == 400
+        assert client.get("/api/does-not-exist").status_code == 404
 
 
-def test_csrf_origin_guard_and_input_validation():
+def test_host_allowlist_csrf_content_type_and_input_validation():
     app = create_app(mode="demo", now=FIXED_NOW)
-    with TestClient(app) as client:
+    with TestClient(app, base_url=LOCAL_URL) as client:
+        # DNS rebinding defense: reject non-loopback Host headers on GET and POST
+        assert client.get("/api/inventory", headers={"Host": "evil.example:8765"}).status_code == 421
+        assert client.get("/api/status", headers={"Host": "testserver"}).status_code == 421
+        assert client.get("/api/status", headers={"Host": "localhost:8765"}).status_code == 200
+
+        # Cross-origin POST blocked
         blocked = client.post(
             "/api/chat/stream",
             json={"message": "hello"},
             headers={"Origin": "https://evil.example"},
         )
         assert blocked.status_code == 403
+
+        # Simple cross-site Content-Type (text/plain) blocked even without Origin
+        plain = client.post(
+            "/api/chat/reset",
+            content='{"session_id":"s1"}',
+            headers={"Content-Type": "text/plain"},
+        )
+        assert plain.status_code == 415
 
         allowed = client.post(
             "/api/chat/stream",
@@ -89,13 +112,26 @@ def test_csrf_origin_guard_and_input_validation():
         )
         assert allowed.status_code == 200
 
+        # Oversized body rejected with 413
+        huge = client.post(
+            "/api/chat/stream",
+            content='{"message":"' + ("a" * 70_000) + '"}',
+            headers={"Content-Type": "application/json"},
+        )
+        assert huge.status_code == 413
+
         assert client.post("/api/chat/stream", json={"message": "   "}).status_code == 400
+        # Non-boolean approved ("false") must NOT be coerced to True
+        assert client.post(
+            "/api/chat/approve",
+            json={"approval_id": "apr_test", "approved": "false"},
+        ).status_code == 400
         assert client.post("/api/chat/approve", json={"approval_id": "missing", "approved": True}).status_code == 404
 
 
 def test_demo_chat_stream_emits_tool_trace_tokens_and_citations():
     app = create_app(mode="demo", now=FIXED_NOW)
-    with TestClient(app) as client:
+    with TestClient(app, base_url=LOCAL_URL) as client:
         resp = client.post(
             "/api/chat/stream",
             json={"message": "Which newsletter mentioned solar sails?", "session_id": "s1"},
@@ -155,6 +191,13 @@ def test_inline_human_in_the_loop_approval_flow(decision):
                             collected.append((current_event, payload))
                             if current_event == "approval_required" and not approval_posted:
                                 approval_posted = True
+                                # Concurrent stream on the same session must be rejected with 409
+                                busy_resp = await client.post(
+                                    "/api/chat/stream",
+                                    json={"message": "hello", "session_id": "apr-test"},
+                                )
+                                assert busy_resp.status_code == 409
+                                assert len(payload["approval_id"]) >= 36  # "apr_" + 32 hex chars
                                 ack = await client.post(
                                     "/api/chat/approve",
                                     json={"approval_id": payload["approval_id"], "approved": decision},
@@ -174,6 +217,59 @@ def test_inline_human_in_the_loop_approval_flow(decision):
                     assert "declined" in by_type["tool_result"]["output"]["result"].lower()
                     assert "declined" in by_type["done"]["answer"].lower()
                 assert state.pending_approvals == {}
+                assert "apr-test" not in state.active_sessions
+        finally:
+            server.should_exit = True
+            await server_task
+            sock.close()
+
+    asyncio.run(run())
+
+
+def test_disconnect_mid_approval_cleans_up_pending_approval_and_history():
+    import socket
+
+    import uvicorn
+
+    async def run():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(16)
+        port = sock.getsockname()[1]
+
+        state = WorkbenchState(mode="demo", now=FIXED_NOW, approval_timeout=30.0)
+        app = create_app(mode="demo", state=state)
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+        server_task = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            while not server.started:
+                await asyncio.sleep(0.02)
+
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=15.0) as client:
+                async with client.stream(
+                    "POST",
+                    "/api/chat/stream",
+                    json={"message": "Summarize Byte Garden from the last 7 days", "session_id": "dc-test"},
+                ) as response:
+                    assert response.status_code == 200
+                    current_event = "message"
+                    async for line in response.aiter_lines():
+                        if line.startswith("event:"):
+                            current_event = line.split(":", 1)[1].strip()
+                        elif line.startswith("data:") and current_event == "approval_required":
+                            # Abort stream immediately before approving
+                            break
+
+                # Give the server loop a moment to process the socket close & cancel the stream
+                for _ in range(50):
+                    if not state.pending_approvals and "dc-test" not in state.active_sessions:
+                        break
+                    await asyncio.sleep(0.02)
+
+                assert state.pending_approvals == {}
+                assert "dc-test" not in state.active_sessions
+                # Incomplete turn must be rolled back so history has no dangling user turn
+                assert state.sessions.get("dc-test", []) == []
         finally:
             server.should_exit = True
             await server_task
@@ -236,7 +332,7 @@ def test_live_async_agent_streams_tokens_and_runs_tools():
             demo_state.openai_client_factory = FakeStreamingOpenAI
             app = create_app(mode="live", state=demo_state)
             transport = httpx.ASGITransport(app=app)
-            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+            async with httpx.AsyncClient(transport=transport, base_url=LOCAL_URL) as client:
                 resp = await client.post("/api/chat/stream", json={"message": "How many publications?"})
                 assert resp.status_code == 200
                 events = parse_sse(resp.text)
@@ -251,17 +347,100 @@ def test_live_async_agent_streams_tokens_and_runs_tools():
     asyncio.run(run())
 
 
+def test_live_agent_rejects_malformed_tool_args_and_rolls_back_on_failed_stream():
+    from newsletter_agent.chat import stream_agent_turn
+
+    summarize_called = False
+
+    async def fake_summarize(_issues):
+        nonlocal summarize_called
+        summarize_called = True
+        raise AssertionError("summarize must not be called on malformed JSON arguments")
+
+    class MalformedThenFailClient:
+        def __init__(self):
+            self.turn = 0
+            self.responses = self
+
+        async def create(self, **kwargs):
+            self.turn += 1
+            if self.turn == 1:
+                # Bad JSON args on a paid tool must return an error without invoking the tool
+                call = SimpleNamespace(
+                    type="function_call",
+                    call_id="call_bad_1",
+                    name="summarize_newsletters",
+                    arguments="{not valid json",
+                    model_dump=lambda exclude_none=True: {
+                        "type": "function_call",
+                        "call_id": "call_bad_1",
+                        "name": "summarize_newsletters",
+                        "arguments": "{not valid json",
+                    },
+                )
+                return SimpleNamespace(output=[call], output_text="", usage=None)
+
+            async def failing_stream():
+                yield SimpleNamespace(type="response.failed")
+
+            return failing_stream()
+
+    async def run():
+        history: list[dict] = [{"role": "user", "content": "prior"}, {"role": "assistant", "content": "ok"}]
+        events = [
+            ev
+            async for ev in stream_agent_turn(
+                MalformedThenFailClient(),
+                "Summarize everything",
+                history,
+                report={"run": {"report_generated_at": "2026-06-01"}},
+                summarize_fn=fake_summarize,
+            )
+        ]
+        assert summarize_called is False
+        tool_result = next(ev for ev in events if ev["type"] == "tool_result")
+        assert "valid JSON object" in tool_result["output"]["error"]
+        assert events[-1]["type"] == "error"
+        # History must roll back to the prior completed turn (no dangling function_call)
+        assert history == [{"role": "user", "content": "prior"}, {"role": "assistant", "content": "ok"}]
+
+    asyncio.run(run())
+
+
+def test_session_history_truncates_on_user_turn_boundary():
+    state = WorkbenchState(mode="demo", now=FIXED_NOW)
+    items: list[dict] = []
+    # 50 turns of 3 items each = 150 items (> MAX_SESSION_ITEMS = 120)
+    for i in range(50):
+        items.append({"role": "user", "content": f"q{i}"})
+        items.append({"type": "function_call", "call_id": f"c{i}"})
+        items.append({"type": "function_call_output", "call_id": f"c{i}", "output": "{}"})
+    state.sessions["s-trim"] = items
+    trimmed = state.get_session("s-trim")
+    assert trimmed[0]["role"] == "user"
+    assert len(trimmed) <= 120
+
+
 def test_spa_serving_and_path_traversal_guard(tmp_path):
     dist = tmp_path / "ui_dist"
     dist.mkdir()
     (dist / "index.html").write_text("<!doctype html><div id='root'>OK</div>", encoding="utf-8")
-    (tmp_path / "secret.txt").write_text("TOP SECRET", encoding="utf-8")
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOP SECRET", encoding="utf-8")
+    # Symlink inside ui_dist pointing outside must also be refused
+    (dist / "leak.txt").symlink_to(secret)
 
     app = create_app(mode="demo", now=FIXED_NOW, ui_dist_dir=dist)
-    with TestClient(app) as client:
+    with TestClient(app, base_url=LOCAL_URL) as client:
         root = client.get("/")
         assert root.status_code == 200 and "id='root'" in root.text
+        assert "script-src 'self'" in root.headers["content-security-policy"]
 
         # Traversal attempt falls back to index.html and never serves parent files
         escaped = client.get("/../secret.txt")
         assert escaped.status_code == 200 and "TOP SECRET" not in escaped.text
+
+        # Symlink escape also blocked
+        symlink_attempt = client.get("/leak.txt")
+        assert symlink_attempt.status_code == 200 and "TOP SECRET" not in symlink_attempt.text
+

@@ -51,8 +51,16 @@ DEFAULT_PORT = 8765
 MAX_SESSIONS = 50
 MAX_SESSION_ITEMS = 120
 MAX_MESSAGE_CHARS = 4000
+MAX_QUERY_CHARS = 500
+MAX_BODY_BYTES = 64 * 1024
 DEFAULT_APPROVAL_TIMEOUT = 120.0
-LOCAL_ORIGINS = frozenset({"127.0.0.1", "localhost"})
+LOCAL_ORIGINS = frozenset({"127.0.0.1", "localhost", "::1"})
+# The React bundle is served from this server only: no inline scripts, no third-party hosts.
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+    "font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; "
+    "frame-ancestors 'none'"
+)
 
 UI_DIST_DIR = Path(__file__).parent / "ui_dist"
 
@@ -62,21 +70,61 @@ def _is_allowed_origin(origin: str) -> bool:
     return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in LOCAL_ORIGINS
 
 
+def _is_allowed_host(host: str | None) -> bool:
+    """Only answer requests addressed to a loopback name. This blocks DNS-rebinding pages,
+    which reach 127.0.0.1 through an attacker-controlled hostname and would otherwise be
+    able to read /api/inventory and /api/search as same-origin."""
+    if not host:
+        return False
+    try:
+        hostname = urlparse(f"//{host}").hostname
+    except ValueError:
+        return False
+    return (hostname or "").lower() in LOCAL_ORIGINS
+
+
 class LocalSecurityMiddleware(BaseHTTPMiddleware):
-    """Add strict security headers and reject cross-origin POSTs to localhost APIs."""
+    """Add strict security headers and reject non-local or cross-origin requests to the localhost API."""
 
     async def dispatch(self, request: Request, call_next) -> Response:
+        if not _is_allowed_host(request.headers.get("host")):
+            return JSONResponse({"error": "Unknown host. Open the workbench via 127.0.0.1 or localhost."},
+                                status_code=421)
         if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.url.path.startswith("/api/"):
             origin = request.headers.get("origin")
             if origin and not _is_allowed_origin(origin):
                 return JSONResponse({"error": "Cross-origin requests are not allowed."}, status_code=403)
+            # Requiring JSON rules out "simple" cross-site form/text POSTs that skip CORS preflight.
+            content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if content_type != "application/json":
+                return JSONResponse({"error": "Content-Type must be application/json."}, status_code=415)
         response: Response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         if request.url.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
         return response
+
+
+class BodyTooLarge(ValueError):
+    pass
+
+
+async def _read_json_body(request: Request) -> Any:
+    """Read a JSON body, refusing anything larger than MAX_BODY_BYTES (even when chunked)."""
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+        raise BodyTooLarge
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > MAX_BODY_BYTES:
+            raise BodyTooLarge
+        chunks.append(chunk)
+    return json.loads(b"".join(chunks) or b"null")
 
 
 def _sse_frame(event_type: str, payload: dict[str, Any]) -> str:
@@ -109,6 +157,7 @@ class WorkbenchState:
         self.briefing_history: list[dict[str, Any]] = []
         self.demo_mailbox: SyntheticGmail | None = None
         self.sessions: dict[str, list[dict[str, Any]]] = {}
+        self.active_sessions: set[str] = set()
         self.pending_approvals: dict[str, asyncio.Future[bool]] = {}
         self._ready = False
 
@@ -209,12 +258,18 @@ class WorkbenchState:
     def get_session(self, session_id: str) -> list[dict[str, Any]]:
         if session_id not in self.sessions:
             if len(self.sessions) >= MAX_SESSIONS:
-                oldest = next(iter(self.sessions))
-                del self.sessions[oldest]
+                idle = [sid for sid in self.sessions if sid not in self.active_sessions]
+                if idle:
+                    del self.sessions[idle[0]]
             self.sessions[session_id] = []
         history = self.sessions[session_id]
         if len(history) > MAX_SESSION_ITEMS:
-            del history[:-MAX_SESSION_ITEMS]
+            # Cut on a user-turn boundary: an orphaned function_call_output or reasoning item
+            # at the head of the input makes the Responses API reject every later turn.
+            start = len(history) - MAX_SESSION_ITEMS
+            while start < len(history) and history[start].get("role") != "user":
+                start += 1
+            del history[:start]
         return history
 
     def make_openai_client(self) -> Any:
@@ -350,6 +405,8 @@ def create_app(
 
         if not query or wb.search_index is None:
             return JSONResponse({"query": query, "mode": search_mode, "total_results": 0, "results": []})
+        if len(query) > MAX_QUERY_CHARS:
+            return JSONResponse({"error": f"q exceeds {MAX_QUERY_CHARS} characters."}, status_code=400)
 
         ref_ms = int(wb.now.timestamp() * 1000) if wb.now is not None else None
         hits = wb.search_index.search(
@@ -364,11 +421,18 @@ def create_app(
             "results": [hit.to_dict() for hit in hits],
         })
 
-    async def api_chat_stream(request: Request) -> Response:
+    async def read_body(request: Request) -> tuple[Any, JSONResponse | None]:
         try:
-            body = await request.json()
-        except (ValueError, json.JSONDecodeError):
-            return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
+            return await _read_json_body(request), None
+        except BodyTooLarge:
+            return None, JSONResponse({"error": f"Request body exceeds {MAX_BODY_BYTES} bytes."}, status_code=413)
+        except (ValueError, UnicodeDecodeError):
+            return None, JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
+
+    async def api_chat_stream(request: Request) -> Response:
+        body, problem = await read_body(request)
+        if problem is not None:
+            return problem
         if not isinstance(body, dict):
             return JSONResponse({"error": "Request body must be a JSON object."}, status_code=400)
         message = str(body.get("message", "")).strip()
@@ -377,12 +441,19 @@ def create_app(
         if len(message) > MAX_MESSAGE_CHARS:
             return JSONResponse({"error": f"message exceeds {MAX_MESSAGE_CHARS} characters."}, status_code=400)
 
-        session_id = str(body.get("session_id") or f"sess_{uuid.uuid4().hex[:10]}")
+        session_id = str(body.get("session_id") or f"sess_{uuid.uuid4().hex[:10]}")[:64]
+        if session_id in wb.active_sessions:
+            return JSONResponse({"error": "A response is already streaming for this session."}, status_code=409)
         conversation = wb.get_session(session_id)
 
         async def event_stream() -> AsyncIterator[str]:
-            yield _sse_frame("session", {"session_id": session_id, "mode": wb.mode})
+            # Check-and-claim happens with no await in between, so it is atomic on the event loop.
+            if session_id in wb.active_sessions:
+                yield _sse_frame("error", {"message": "A response is already streaming for this session."})
+                return
+            wb.active_sessions.add(session_id)
             try:
+                yield _sse_frame("session", {"session_id": session_id, "mode": wb.mode})
                 if wb.mode == "demo":
                     stream = stream_demo_agent_turn(
                         message,
@@ -415,7 +486,9 @@ def create_app(
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001
-                yield _sse_frame("error", {"message": f"Agent stream failed: {type(error).__name__}: {error}"})
+                yield _sse_frame("error", {"message": f"Agent stream failed: {type(error).__name__}"})
+            finally:
+                wb.active_sessions.discard(session_id)
 
         return StreamingResponse(
             event_stream(),
@@ -428,35 +501,40 @@ def create_app(
         )
 
     async def api_chat_approve(request: Request) -> JSONResponse:
-        try:
-            body = await request.json()
-        except (ValueError, json.JSONDecodeError):
-            return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
+        body, problem = await read_body(request)
+        if problem is not None:
+            return problem
         if not isinstance(body, dict) or "approval_id" not in body or "approved" not in body:
             return JSONResponse({"error": "approval_id and approved are required."}, status_code=400)
+        approved = body["approved"]
+        # A paid action needs an unambiguous yes: bool("false") would be True, so only accept real booleans.
+        if not isinstance(approved, bool):
+            return JSONResponse({"error": "approved must be a JSON boolean."}, status_code=400)
         approval_id = str(body["approval_id"])
-        approved = bool(body["approved"])
         resolved = wb.resolve_approval(approval_id, approved)
         if not resolved:
             return JSONResponse({"error": "Unknown or expired approval_id."}, status_code=404)
         return JSONResponse({"ok": True, "approval_id": approval_id, "approved": approved})
 
     async def api_chat_reset(request: Request) -> JSONResponse:
-        try:
-            body = await request.json()
-        except (ValueError, json.JSONDecodeError):
-            body = {}
+        body, problem = await read_body(request)
+        if problem is not None:
+            return problem
         session_id = str(body.get("session_id", "")) if isinstance(body, dict) else ""
+        if session_id in wb.active_sessions:
+            return JSONResponse({"error": "Stop the current response before resetting."}, status_code=409)
         if session_id and session_id in wb.sessions:
             del wb.sessions[session_id]
         return JSONResponse({"ok": True})
 
     async def serve_spa(request: Request) -> Response:
+        rel = request.path_params.get("path", "").lstrip("/")
+        if rel == "api" or rel.startswith("api/"):
+            return JSONResponse({"error": "Not found."}, status_code=404)
         dist = wb.ui_dist_dir.resolve()
         index_html = dist / "index.html"
         if not index_html.is_file():
             return HTMLResponse(_placeholder_html(wb.mode))
-        rel = request.path_params.get("path", "").lstrip("/")
         if rel:
             candidate = (dist / rel).resolve()
             if candidate.is_relative_to(dist) and candidate.is_file():
