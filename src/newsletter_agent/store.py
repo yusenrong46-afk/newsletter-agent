@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS search_embeddings (
     vector BLOB NOT NULL,
     PRIMARY KEY (doc_id, model)
 );
+CREATE INDEX IF NOT EXISTS search_embeddings_by_model ON search_embeddings (model);
 """
 
 
@@ -250,6 +251,9 @@ class InventoryStore:
                 )
                 connection.execute("DROP TABLE search_embeddings")
                 connection.execute("ALTER TABLE search_embeddings_v3 RENAME TO search_embeddings")
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS search_embeddings_by_model ON search_embeddings (model)"
+                )
             if version < SCHEMA_VERSION:
                 connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             connection.commit()

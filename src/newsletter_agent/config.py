@@ -41,6 +41,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_tokens": 600_000,
         "auto_approve": False,  # Only `newsletter-agent schedule` turns this on, after asking.
     },
+    "search": {
+        # "offline" (default) embeds locally with zero API calls; "openai" opts into text-embedding-3-small
+        # during approved live inventory/briefing runs and live searches.
+        "embedder": "offline",
+    },
 }
 
 
@@ -100,6 +105,7 @@ def load_config() -> dict:
         "display_timezone": DEFAULT_CONFIG["display_timezone"],
         "retention_days": DEFAULT_CONFIG["retention_days"],
         "briefing": dict(DEFAULT_CONFIG["briefing"]),
+        "search": dict(DEFAULT_CONFIG["search"]),
     }
     path = app_home() / "config.toml"
     if path.exists():
@@ -110,6 +116,10 @@ def load_config() -> dict:
             raise ValueError(f"retention_days in {path} must be a whole number of days, at least 1.")
         config["retention_days"] = retention
         config["briefing"].update(saved.get("briefing", {}))
+        config["search"].update(saved.get("search", {}))
+        embedder = config["search"].get("embedder", "offline")
+        if embedder not in ("offline", "openai"):
+            raise ValueError(f"search.embedder in {path} must be 'offline' or 'openai'.")
     return config
 
 
@@ -132,6 +142,9 @@ def save_config(config: dict):
         "[briefing]",
     ]
     lines += [f"{key} = {toml_value(value)}" for key, value in config["briefing"].items()]
+    search_cfg = config.get("search", DEFAULT_CONFIG["search"])
+    lines += ["", "[search]"]
+    lines += [f"{key} = {toml_value(value)}" for key, value in search_cfg.items()]
     private_dir()
     write_private_file(app_home() / "config.toml", "\n".join(lines) + "\n")
 

@@ -450,3 +450,54 @@ def test_cli_search_command_json_and_empty_index(tmp_path, capsys):
     assert cli.main(["search", "river otters", "--days", "0"]) == 1
     assert "--days must be at least 1" in capsys.readouterr().err
 
+
+def test_opt_in_search_embedder_config_and_resolvers(tmp_path):
+    from newsletter_agent import config
+    from newsletter_agent.search import resolve_embedder, resolve_query_embedder
+
+    # Default is strictly offline
+    settings = config.load_config()
+    assert settings["search"]["embedder"] == "offline"
+    assert isinstance(resolve_embedder(allow_remote=True, client_factory=lambda: object()), OfflineEmbedder)
+
+    # Opt-in to openai persists across save/load, but still never runs when allow_remote=False
+    settings["search"]["embedder"] = "openai"
+    config.save_config(settings)
+    assert config.load_config()["search"]["embedder"] == "openai"
+    assert isinstance(resolve_embedder(allow_remote=False, client_factory=lambda: object()), OfflineEmbedder)
+
+    resolved = resolve_embedder(allow_remote=True, client_factory=lambda: object())
+    assert isinstance(resolved, OpenAIEmbedder)
+    assert resolved.model_name == EMBEDDING_MODEL
+
+    # Query embedder stays offline until OpenAI vectors are actually present in the index
+    store = InventoryStore(tmp_path / "inventory")
+    try:
+        index = HybridSearchIndex(store)
+        index.upsert_documents(sample_docs()[:1], embedder=OfflineEmbedder())
+        assert isinstance(resolve_query_embedder(index, client_factory=lambda: object()), OfflineEmbedder)
+
+        vec = pack_vector([1.0, 0.0, 0.0, 0.0])
+        store.connection.execute(
+            "INSERT INTO search_embeddings VALUES ('bullet:m1:0', ?, 4, ?)", (EMBEDDING_MODEL, vec),
+        )
+        store.connection.commit()
+        assert isinstance(resolve_query_embedder(index, client_factory=lambda: object()), OpenAIEmbedder)
+
+        # Verify model index exists on search_embeddings
+        indexes = {
+            row[0]
+            for row in store.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'search_embeddings'"
+            )
+        }
+        assert "search_embeddings_by_model" in indexes
+    finally:
+        store.close()
+
+    # Invalid embedder value is rejected on load
+    (config.app_home() / "config.toml").write_text('[search]\nembedder = "bogus"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="search.embedder"):
+        config.load_config()
+
+

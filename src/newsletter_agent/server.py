@@ -43,7 +43,7 @@ from .classify import OPENAI_SDK_RETRIES, OPENAI_TIMEOUT_SECONDS
 from .demo import OfflineModel, SyntheticGmail, build_demo_mailbox, demo_gmail_client
 from .inventory import run_inventory
 from .scan import InventoryOptions
-from .search import HybridSearchIndex, SearchMode, sync_saved_artifacts_to_index
+from .search import HybridSearchIndex, SearchMode, resolve_query_embedder, sync_saved_artifacts_to_index
 from .store import InventoryStore, list_briefing_paths, load_latest_briefing, load_latest_report
 
 DEFAULT_HOST = "127.0.0.1"
@@ -409,8 +409,15 @@ def create_app(
             return JSONResponse({"error": f"q exceeds {MAX_QUERY_CHARS} characters."}, status_code=400)
 
         ref_ms = int(wb.now.timestamp() * 1000) if wb.now is not None else None
+        active_embedder = resolve_query_embedder(wb.search_index, allow_remote=(wb.mode == "live"))
         hits = wb.search_index.search(
-            query, mode=search_mode, publication=publication, days=days, limit=limit, now_ms=ref_ms,
+            query,
+            mode=search_mode,
+            embedder=active_embedder,
+            publication=publication,
+            days=days,
+            limit=limit,
+            now_ms=ref_ms,
         )
         return JSONResponse({
             "query": query,

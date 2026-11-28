@@ -39,9 +39,10 @@ def finish_run(run: InventoryRun, demo: bool = False) -> dict:
     run.store.save_classifications()
     run.save_checkpoint()
     report = build_report(run)
-    from .search import HybridSearchIndex
+    from .search import HybridSearchIndex, resolve_embedder
 
-    HybridSearchIndex(run.store).index_inventory(report)
+    allow_remote = not demo and report["run"]["status"] not in ("preflight", "awaiting_approval")
+    HybridSearchIndex(run.store).index_inventory(report, embedder=resolve_embedder(allow_remote=allow_remote))
     if run.listing_complete:
         # Only a complete listing shows the full picture; never prune after a partial one.
         run.store.prune(run.state.window_end_ms, config.load_config()["retention_days"])

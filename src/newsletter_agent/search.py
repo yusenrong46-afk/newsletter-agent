@@ -21,10 +21,12 @@ import re
 import sqlite3
 import sys
 from array import array
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
+from . import config
 from .briefing import publication_names
 from .classify import SUBSCRIPTION_CATEGORIES
 from .store import InventoryStore, list_briefing_paths, load_latest_report
@@ -38,6 +40,7 @@ OFFLINE_EMBEDDING_DIMS = 384
 
 RRF_K = 60
 MIN_VECTOR_SIMILARITY = 0.05
+MAX_VECTOR_SCAN_DOCS = 20_000
 DAY_MS = 86_400_000
 
 SearchMode = Literal["hybrid", "lexical", "vector"]
@@ -292,6 +295,42 @@ class OpenAIEmbedder:
             ordered = sorted(response.data, key=lambda item: item.index)
             vectors.extend(normalize(list(item.embedding)) for item in ordered)
         return vectors
+
+
+def resolve_embedder(
+    *,
+    allow_remote: bool = False,
+    client_factory: Callable[[], Any] | None = None,
+) -> Embedder:
+    """Return the configured embedder. Defaults to OfflineEmbedder (zero API cost).
+
+    Only returns OpenAIEmbedder when `[search] embedder = "openai"` is explicitly configured,
+    `allow_remote` is True (e.g., an approved non-demo run), and an API key or factory is available.
+    """
+    if not allow_remote:
+        return OfflineEmbedder()
+    mode = config.load_config().get("search", {}).get("embedder", "offline")
+    if mode != "openai":
+        return OfflineEmbedder()
+    if client_factory is None:
+        if not config.has_api_key():
+            return OfflineEmbedder()
+        from .classify import make_openai_client
+
+        client_factory = make_openai_client
+    return OpenAIEmbedder(client_factory())
+
+
+def resolve_query_embedder(
+    index: HybridSearchIndex,
+    *,
+    allow_remote: bool = True,
+    client_factory: Callable[[], Any] | None = None,
+) -> Embedder:
+    """Choose the query-time embedder: use OpenAI only if opted in AND matching vectors are indexed."""
+    if not allow_remote or index.stored_embedding_models().get(EMBEDDING_MODEL, 0) == 0:
+        return OfflineEmbedder()
+    return resolve_embedder(allow_remote=True, client_factory=client_factory)
 
 
 # --- Document extraction (privacy-safe) ---------------------------------------
@@ -566,8 +605,10 @@ class HybridSearchIndex:
             FROM search_embeddings e
             JOIN search_docs d ON d.doc_id = e.doc_id
             WHERE {where_sql}
+            ORDER BY d.internal_date DESC
+            LIMIT ?
             """,
-            [embedder.model_name, *extra_params],
+            [embedder.model_name, *extra_params, MAX_VECTOR_SCAN_DOCS],
         ).fetchall()
         scored: list[tuple[float, tuple[Any, ...]]] = []
         for row in rows:
@@ -706,7 +747,10 @@ def run_search_command(
         if index.count_documents() == 0:
             print("No indexed briefings or inventory yet. Run `newsletter-agent inventory`, `brief`, or `demo`.")
             return 1
-        hits = index.search(query, mode=mode, publication=publication, days=days, limit=limit)
+        active_embedder = resolve_query_embedder(index)
+        hits = index.search(
+            query, mode=mode, embedder=active_embedder, publication=publication, days=days, limit=limit,
+        )
     finally:
         store.close()
 

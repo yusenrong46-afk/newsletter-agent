@@ -237,3 +237,26 @@ def test_offline_tool_router_selects_tools_and_ignores_prompt_injection():
     )
     assert tool == "search_briefings" and "delete_all_emails" not in args["query"]
 
+
+def test_sync_answer_question_rejects_non_object_tool_arguments():
+    asked = False
+
+    def should_not_ask(_prompt: str) -> bool:
+        nonlocal asked
+        asked = True
+        return True
+
+    client = ScriptedClient([
+        SimpleNamespace(
+            output=[item(type="function_call", call_id="c_bad", name="summarize_newsletters", arguments='["bad"]')],
+            output_text="",
+        ),
+        SimpleNamespace(output=[item(type="message")], output_text="Done."),
+    ])
+    conversation = [{"role": "user", "content": "Summarize"}]
+    assert chat.answer_question(client, conversation, REPORT, ask=should_not_ask) == "Done."
+    assert asked is False
+    outputs = [entry for entry in conversation if entry.get("type") == "function_call_output"]
+    assert "valid JSON object" in outputs[0]["output"]
+
+

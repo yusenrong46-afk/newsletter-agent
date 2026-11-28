@@ -166,6 +166,24 @@ async def summarize_with_gmail(issues: list[dict]):
         return await summarize_issues(gmail, client, issues, budget)
 
 
+def _format_summary_output(report: dict, issues: list[dict], summary: Any) -> dict:
+    return {
+        "inventory_generated_at": report["run"]["report_generated_at"],
+        "issues": [
+            {
+                "message_id": issue["message_id"],
+                "publication": issue["publication"],
+                "subject": issue["subject"],
+                "received": issue["received"],
+                "bullets": summary.bullets.get(issue["message_id"], []),
+                "not_summarized_reason": summary.not_summarized.get(issue["message_id"]),
+            }
+            for issue in issues
+        ],
+        "usage": summary.usage,
+    }
+
+
 def summarize_newsletters(report: dict | None, publication: str | None, category: str, days: int,
                           ask, summarize=summarize_with_gmail, now: datetime | None = None) -> dict:
     if not report:
@@ -178,16 +196,7 @@ def summarize_newsletters(report: dict | None, publication: str | None, category
                f"{CHAT_SUMMARY_BUDGET.max_calls} calls / {CHAT_SUMMARY_BUDGET.max_tokens:,} tokens)?"):
         return {"result": "The user declined. Nothing was read or sent."}
     summary = asyncio.run(summarize(issues))
-    return {
-        "inventory_generated_at": report["run"]["report_generated_at"],
-        "issues": [
-            {"publication": issue["publication"], "subject": issue["subject"], "received": issue["received"],
-             "bullets": summary.bullets.get(issue["message_id"], []),
-             "not_summarized_reason": summary.not_summarized.get(issue["message_id"])}
-            for issue in issues
-        ],
-        "usage": summary.usage,
-    }
+    return _format_summary_output(report, issues, summary)
 
 
 def search_briefings(
@@ -313,6 +322,24 @@ def plan_offline_tool_call(question: str, known_publications: list[str] | None =
                                 "days": fallback_days, "limit": 6}
 
 
+def _run_readonly_tool(
+    name: str,
+    arguments: dict[str, Any],
+    report: dict | None,
+    search_index: HybridSearchIndex | None = None,
+    *,
+    now_ms: int | None = None,
+) -> dict[str, Any] | None:
+    """Execute any local read-only tool; return None for approval-gated or unknown tools."""
+    if name == "get_inventory_overview":
+        return get_inventory_overview(report)
+    if name == "list_publications":
+        return list_publications(report, **arguments)
+    if name == "search_briefings":
+        return search_briefings(search_index, now_ms=now_ms, **arguments)
+    return None
+
+
 def run_tool(
     name: str,
     arguments: dict,
@@ -320,12 +347,9 @@ def run_tool(
     ask,
     search_index: HybridSearchIndex | None = None,
 ) -> dict:
-    if name == "get_inventory_overview":
-        return get_inventory_overview(report)
-    if name == "list_publications":
-        return list_publications(report, **arguments)
-    if name == "search_briefings":
-        return search_briefings(search_index, **arguments)
+    readonly = _run_readonly_tool(name, arguments, report, search_index)
+    if readonly is not None:
+        return readonly
     if name == "summarize_newsletters":
         return summarize_newsletters(report, ask=ask, **arguments)
     return {"error": f"Unknown tool {name}"}
@@ -359,7 +383,10 @@ def answer_question(
         for call in calls:
             try:
                 arguments = json.loads(call.arguments)
-                output = run_tool(call.name, arguments, report, ask, search_index=search_index)
+                if not isinstance(arguments, dict):
+                    output: dict[str, Any] = {"error": "Tool arguments were not a valid JSON object."}
+                else:
+                    output = run_tool(call.name, arguments, report, ask, search_index=search_index)
             except (json.JSONDecodeError, TypeError, ValueError) as error:
                 output = {"error": f"Tool failed: {type(error).__name__}"}
             conversation.append({"type": "function_call_output", "call_id": call.call_id,
@@ -437,12 +464,9 @@ async def execute_tool_stream(
     now_ms = int(moment.timestamp() * 1000)
 
     try:
-        if name == "get_inventory_overview":
-            output = get_inventory_overview(report)
-        elif name == "list_publications":
-            output = list_publications(report, **arguments)
-        elif name == "search_briefings":
-            output = search_briefings(search_index, now_ms=now_ms, **arguments)
+        readonly = _run_readonly_tool(name, arguments, report, search_index, now_ms=now_ms)
+        if readonly is not None:
+            output = readonly
         elif name == "summarize_newsletters":
             if not report:
                 output = no_inventory()
@@ -490,21 +514,7 @@ async def execute_tool_stream(
                         output = {"result": "The user declined. Nothing was read or sent."}
                     else:
                         summary = await summarize_fn(issues)
-                        output = {
-                            "inventory_generated_at": report["run"]["report_generated_at"],
-                            "issues": [
-                                {
-                                    "message_id": issue["message_id"],
-                                    "publication": issue["publication"],
-                                    "subject": issue["subject"],
-                                    "received": issue["received"],
-                                    "bullets": summary.bullets.get(issue["message_id"], []),
-                                    "not_summarized_reason": summary.not_summarized.get(issue["message_id"]),
-                                }
-                                for issue in issues
-                            ],
-                            "usage": summary.usage,
-                        }
+                        output = _format_summary_output(report, issues, summary)
         else:
             output = {"error": f"Unknown tool {name}"}
     except (TypeError, ValueError, KeyError, OpenAIError, OSError) as error:

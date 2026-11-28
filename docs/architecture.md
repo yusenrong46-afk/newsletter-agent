@@ -115,10 +115,10 @@ Invented, missing or duplicate IDs count as unresolved and lower recall. A budge
 
 `search.py` indexes only privacy-safe fields into `inventory/newsletter.db` (schema v3): fact-checked briefing bullets, top stories, and subscription issue subjects. Raw email bodies never enter the index.
 
-- **Tables:** `search_docs` (document metadata and text), `search_fts` (SQLite FTS5 with `porter unicode61` and `bm25(search_fts, 0.0, 2.0, 1.5, 1.0)` weighting publication > subject > text), and `search_embeddings` (composite primary key `(doc_id, model)` storing L2-normalized float32 blobs so multiple embedding models coexist cleanly).
+- **Tables:** `search_docs` (document metadata and text), `search_fts` (SQLite FTS5 with `porter unicode61` and `bm25(search_fts, 0.0, 2.0, 1.5, 1.0)` weighting publication > subject > text), and `search_embeddings` (composite primary key `(doc_id, model)` plus `search_embeddings_by_model` index storing L2-normalized float32 blobs so multiple embedding models coexist cleanly).
 - **Fusion:** Reciprocal Rank Fusion (`k=60`) combines lexical FTS5 ranks and dense cosine ranks (`MIN_VECTOR_SIMILARITY = 0.05`) with publication and recency filters applied before ranking.
-- **Embedders:** `OfflineEmbedder` (`offline-ngram-v1`, 384-d) is used by default for zero-cost local indexing, `--demo`, and CI. `OpenAIEmbedder` (`text-embedding-3-small`, 512-d) is available programmatically when opted in.
-- **Scaling & retention:** cosine similarity runs as a linear scan in Python over vectors for the active model (fast for personal mailboxes up to ~10k indexed documents). `store.prune()` removes expired rows from `search_docs`, `search_fts`, and `search_embeddings` in 500-row chunks alongside `metadata`.
+- **Embedders:** `OfflineEmbedder` (`offline-ngram-v1`, 384-d) is used by default for zero-cost local indexing, `--demo`, and CI. Set `embedder = "openai"` under `[search]` in `config.toml` to opt into `OpenAIEmbedder` (`text-embedding-3-small`, 512-d) during approved live inventory/briefing runs and live searches.
+- **Scaling & retention:** cosine similarity runs as a bounded linear scan in Python (`MAX_VECTOR_SCAN_DOCS = 20_000`, ordered newest-first) over vectors for the active model. `store.prune()` removes expired rows from `search_docs`, `search_fts`, and `search_embeddings` in 500-row chunks alongside `metadata`.
 
 ## Local Agent Workbench (`newsletter-agent ui`)
 
