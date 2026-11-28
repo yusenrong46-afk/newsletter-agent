@@ -1,3 +1,4 @@
+import { createSseParser } from './sse'
 import type {
   AgentEvent,
   BriefingsResponse,
@@ -94,44 +95,28 @@ export async function streamChat(
 
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
-  let buffer = ''
+  let sawTerminalEvent = false
 
-  const processBlock = (rawBlock: string) => {
-    const lines = rawBlock.split('\n')
-    let eventName = 'message'
-    const dataLines: string[] = []
-    for (const line of lines) {
-      if (line.startsWith('event:')) {
-        eventName = line.slice(6).trim()
-      } else if (line.startsWith('data:')) {
-        dataLines.push(line.slice(5).trim())
-      }
+  const parser = createSseParser((parsed) => {
+    const typed = parsed as unknown as AgentEvent
+    if (typed.type === 'done' || typed.type === 'error') {
+      sawTerminalEvent = true
     }
-    if (!dataLines.length) return
-    try {
-      const parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>
-      const typed = { type: eventName, ...parsed } as AgentEvent
-      onEvent(typed)
-    } catch {
-      // Ignore malformed chunk
-    }
-  }
+    onEvent(typed)
+  })
 
   while (true) {
     const { value, done } = await reader.read()
     if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    buffer = buffer.replace(/\r\n/g, '\n')
-    let boundary = buffer.indexOf('\n\n')
-    while (boundary !== -1) {
-      const block = buffer.slice(0, boundary).trim()
-      buffer = buffer.slice(boundary + 2)
-      if (block) processBlock(block)
-      boundary = buffer.indexOf('\n\n')
-    }
+    parser.feed(decoder.decode(value, { stream: true }))
   }
 
-  if (buffer.trim()) {
-    processBlock(buffer.trim())
+  // Flush any buffered multi-byte UTF-8 bytes and trailing SSE block.
+  const trailing = decoder.decode()
+  if (trailing) parser.feed(trailing)
+  parser.flush()
+
+  if (!sawTerminalEvent && !signal?.aborted) {
+    throw new Error('Connection ended before the response completed.')
   }
 }

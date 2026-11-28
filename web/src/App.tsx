@@ -195,11 +195,22 @@ export function App() {
       try {
         await streamChat(text, sessionId, onEvent, controller.signal)
       } catch (err: unknown) {
+        const settlePending = (msg: ChatMessage, error?: string): ChatMessage => ({
+          ...msg,
+          error: error ?? msg.error,
+          streaming: false,
+          approvals: msg.approvals.map((a) =>
+            a.decision === 'pending' ? { ...a, decision: 'declined', submitting: false } : a,
+          ),
+          tools: msg.tools.map((t) =>
+            t.status === 'running' || t.status === 'awaiting_approval' ? { ...t, status: 'error' } : t,
+          ),
+        })
         if ((err as { name?: string })?.name !== 'AbortError') {
           const message = err instanceof Error ? err.message : 'Connection interrupted.'
-          updateAssistantMessage(assistantId, (msg) => ({ ...msg, error: message, streaming: false }))
+          updateAssistantMessage(assistantId, (msg) => settlePending(msg, message))
         } else {
-          updateAssistantMessage(assistantId, (msg) => ({ ...msg, streaming: false }))
+          updateAssistantMessage(assistantId, (msg) => settlePending(msg))
         }
       } finally {
         updateAssistantMessage(assistantId, (msg) => ({ ...msg, streaming: false }))

@@ -264,7 +264,7 @@ export function ChatPanel({
             </div>
           </div>
         ) : (
-          <div className="message-list">
+          <div className="message-list" aria-live="polite" aria-relevant="additions text">
             {messages.map((msg) => (
               <article key={msg.id} className={`chat-turn turn-${msg.role}`}>
                 <div className="turn-label">{msg.role === 'user' ? 'You' : 'Newsletter Agent'}</div>
