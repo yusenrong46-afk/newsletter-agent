@@ -12,11 +12,12 @@ Helpful details include what you found, how to reproduce it (with synthetic data
 
 Things worth reporting:
 - Email content reaching OpenAI outside the documented triage rules
-- Email bodies, tokens, keys, or unsubscribe URLs written to disk or logs
+- Email bodies, tokens, keys, or unsubscribe URLs written to disk, search tables, or logs
 - Prompt-injection paths that let email text cause actions beyond a misleading summary
-- HTML report or briefing escaping problems, such as script injection from email text
+- HTML report, briefing, or React workbench escaping problems, such as script injection from email text
+- Local workbench (`newsletter-agent ui`) security bypasses (Host/DNS rebinding, CSRF/Origin, approval bypass, or static path traversal)
 - Any path to Gmail write access
 
 ## Design safeguards
 
-The Gmail scope is read-only. The model has no Gmail tools, and email text is treated as untrusted. Local files are owner-only, and HTML output uses a strict Content-Security-Policy. See [docs/privacy.md](docs/privacy.md).
+The Gmail scope is read-only. The model has no Gmail tools, and email text is treated as untrusted. Local files are owner-only, and HTML output uses a strict Content-Security-Policy. The opt-in local workbench (`newsletter-agent ui`) binds strictly to `127.0.0.1`, validates `Host`, `Origin`, and JSON `Content-Type`, serves its UI under a strict CSP, and enforces inline approval before any Gmail summarization call. See [docs/privacy.md](docs/privacy.md).

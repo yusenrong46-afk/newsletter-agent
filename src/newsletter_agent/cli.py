@@ -102,6 +102,29 @@ def command_chat(args) -> int:
     return run_chat()
 
 
+def command_search(args) -> int:
+    from .search import run_search_command
+
+    if args.days is not None and args.days < 1:
+        raise ValueError("--days must be at least 1")
+    if args.limit < 1:
+        raise ValueError("--limit must be at least 1")
+    return run_search_command(
+        query=args.query,
+        publication=args.publication,
+        days=args.days,
+        mode=args.mode,
+        limit=args.limit,
+        as_json=args.json,
+    )
+
+
+def command_ui(args) -> int:
+    from .server import run_ui_command
+
+    return run_ui_command(demo=args.demo, port=args.port, open_browser=not args.no_open)
+
+
 def command_brief(args) -> int:
     from .briefing import run_briefing_command
 
@@ -161,6 +184,23 @@ def build_parser() -> argparse.ArgumentParser:
     report.set_defaults(handler=command_report)
 
     commands.add_parser("chat", help="Ask questions about your newsletters").set_defaults(handler=command_chat)
+
+    search = commands.add_parser("search", help="Hybrid keyword + semantic search over indexed briefings and subjects")
+    search.add_argument("query", help="Topic, keyword, or question to search for")
+    search.add_argument("--publication", help="Filter to publications whose name contains this text")
+    search.add_argument("--days", type=int, help="Only search items from the last N days")
+    search.add_argument("--mode", choices=("hybrid", "lexical", "vector"), default="hybrid",
+                        help="Ranking mode (default: hybrid RRF)")
+    search.add_argument("--limit", type=int, default=8, help="Maximum results to show (default: 8)")
+    search.add_argument("--json", action="store_true", help="Print results as JSON")
+    search.set_defaults(handler=command_search)
+
+    ui = commands.add_parser("ui", help="Launch the local React Agent Workbench (127.0.0.1 only)")
+    ui.add_argument("--demo", action="store_true",
+                    help="Run with the synthetic mailbox and offline tool-calling agent (no accounts needed)")
+    ui.add_argument("--port", type=int, default=8765, help="Localhost port (default: 8765)")
+    ui.add_argument("--no-open", action="store_true", help="Do not open the browser automatically")
+    ui.set_defaults(handler=command_ui)
 
     brief = commands.add_parser("brief", help="Summarize new newsletter issues")
     brief.add_argument("--yes", action="store_true", help="Approve OpenAI use without a prompt")

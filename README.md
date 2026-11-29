@@ -23,7 +23,8 @@ It runs on your own computer, reads Gmail read-only through a local [MCP](https:
 - **Inventory:** scans 90 days of mail, including archived mail, and reports each newsletter or subscription with how much it sends, how much sits unread, and a weekly trend.
 - **Cleanup suggestions:** points out newsletters you mostly don't open ("15 received, 14 still unread"). It only suggests; it never unsubscribes or changes anything.
 - **Briefing:** each morning, summarizes only *new* editorial newsletters. Every bullet cites the email it came from. A second pass fact-checks each bullet against its email and removes unsupported ones, and a third merges the same story from several newsletters into "top stories".
-- **Chat:** answers questions like "what do I get most?" or "summarize Byte Garden from this week."
+- **Hybrid search:** combines SQLite FTS5 (BM25) with dense vector similarity via Reciprocal Rank Fusion over indexed briefing bullets, top stories, and subscription subjects (never raw email bodies).
+- **Chat & Agent Workbench UI:** ask questions in the terminal (`chat`) or in the opt-in local React workbench (`ui`), with live tool traces, citations, hybrid search comparison, and inline approval before reading Gmail.
 - **Safety:** before anything costs money, it shows a free preflight with the scope and a token estimate, asks for approval, and enforces a hard budget.
 
 <details><summary>Demo briefing screenshot</summary>
@@ -36,10 +37,11 @@ It runs on your own computer, reads Gmail read-only through a local [MCP](https:
 
 ```bash
 uv tool install git+https://github.com/yusenrong46-afk/newsletter-agent
-newsletter-agent demo --open
+newsletter-agent demo --open        # static HTML inventory + briefing
+newsletter-agent ui --demo          # interactive local Agent Workbench (127.0.0.1)
 ```
 
-The demo runs the **real** pipeline: the MCP server, scan, triage, classification, grouping, reconciliation and briefing. It uses about 170 invented emails and an offline stand-in for the model. The mailbox includes deliberate edge cases:
+The demo runs the **real** pipeline: the MCP server, scan, triage, classification, grouping, reconciliation, briefing, hybrid search index, and tool-using agent. It uses about 170 invented emails and an offline stand-in for the model. The mailbox includes deliberate edge cases:
 - two newsletters sent through the same delivery service
 - a shop that sends both promotions and receipts
 - a friend's personal email
@@ -60,6 +62,7 @@ You bring your own Google OAuth client and OpenAI key, so your email never passe
 6. `newsletter-agent inventory` shows the same preflight, asks y/N, then classifies.
 7. `newsletter-agent report --open` opens the interactive HTML report.
 8. `newsletter-agent brief --open` makes today's briefing; `newsletter-agent schedule 07:00` runs it daily (macOS, Linux and Windows).
+9. `newsletter-agent search "topic"` searches indexed briefings and subjects; `newsletter-agent ui` launches the local Agent Workbench.
 
 | Command | What it does |
 |---|---|
@@ -70,9 +73,11 @@ You bring your own Google OAuth client and OpenAI key, so your email never passe
 | `report [--open]` | Latest HTML report |
 | `brief [--yes] [--open]` | Summarizes new newsletter issues |
 | `schedule HH:MM` / `unschedule` | Daily briefing (launchd, systemd timer or Task Scheduler), after explicit consent |
-| `chat` | Asks about your newsletters |
+| `search QUERY [--mode hybrid\|lexical\|vector] [--publication P] [--days N] [--json]` | Hybrid BM25 + vector search over indexed briefing bullets, top stories, and subjects |
+| `chat` | Asks about your newsletters in the terminal (4 read-only tools) |
+| `ui [--demo] [--port 8765] [--no-open]` | Opt-in local React Agent Workbench bound strictly to `127.0.0.1` |
 | `demo [--open] [--real-model]` | Synthetic mailbox, real pipeline |
-| `eval [--real-model] [--runs N]` | Scores the AI on invented emails with known answers: a standard set, a harder set, and the briefing team. `--runs` repeats it and reports the mean and range |
+| `eval [--real-model] [--runs N]` | Scores the AI on invented emails (standard, hard, briefing team) plus offline retrieval and tool-routing regression checks. `--runs` repeats it and reports the mean and range |
 
 ## How it works
 
@@ -86,9 +91,12 @@ flowchart LR
     M --> R[Python groups,<br/>counts, reconciles]
     R --> H[HTML report]
     R --> B[Briefing<br/>sources checked]
+    R --> I[Hybrid search index<br/>FTS5 + vectors]
+    B --> I
+    I --> U[Chat / Local UI<br/>SSE + inline approval]
 ```
 
-The model's only job is to label messages (newsletter, promotion, receipt…) and write briefing bullets. Python owns pagination, grouping, arithmetic and validation. See [docs/architecture.md](docs/architecture.md).
+The model's only job is to label messages (newsletter, promotion, receipt…), write briefing bullets, and answer questions via declared local tools. Python owns pagination, grouping, arithmetic, indexing, and validation. See [docs/architecture.md](docs/architecture.md).
 
 ## Design decisions and trade-offs
 
@@ -99,7 +107,7 @@ The model's only job is to label messages (newsletter, promotion, receipt…) an
   - Mail with mailing-list evidence sends an excerpt with links removed.
   - Repeat senders with no such evidence send headers only.
   - Everything else never leaves your computer.
-  - Bodies are never written to disk, and personalized unsubscribe URLs are stored only as yes/no.
+  - Bodies are never written to disk (including the search index), and personalized unsubscribe URLs are stored only as yes/no.
 - **Exactly two read-only MCP tools.**
   - The inventory reaches Gmail only through the protocol, never by calling Google's library directly.
   - The model never gets Gmail tools.
@@ -113,7 +121,7 @@ The model's only job is to label messages (newsletter, promotion, receipt…) an
   - a free preflight, then one approval, then a hard per-run budget;
   - partial results on interruption, and `--resume` without double counting;
   - classifications are cached by message ID and prompt/schema version, so reruns are cheap.
-- **Static HTML instead of a dashboard server:** no ports and no login. A Content-Security-Policy blocks every remote load, including tracking pixels.
+- **Static HTML by default, opt-in local workbench:** `report` and `brief` produce self-contained HTML files with zero open ports and a strict CSP. `newsletter-agent ui` starts an opt-in local server bound strictly to `127.0.0.1` with Host-header (DNS rebinding), Origin, JSON Content-Type, and CSP enforcement.
 - **Testing against reality found what mocks missed.** A real Ctrl-C on a live scan showed that an interrupted metadata read could break the totals, and that shutdown errors hid the saved report. A full 90-day scan of a real mailbox hit Gmail rate limits, so the retry count was raised. Each of these now has a regression test.
 
 ## Privacy and safety
@@ -137,8 +145,13 @@ Details: [docs/privacy.md](docs/privacy.md).
 ```bash
 git clone https://github.com/yusenrong46-afk/newsletter-agent && cd newsletter-agent
 uv sync
-uv run pytest            # offline; synthetic email only
+uv run pytest                     # offline; synthetic email only
 uv run newsletter-agent demo --open
+uv run newsletter-agent ui --demo
+
+# Frontend (React + TypeScript in web/, builds into src/newsletter_agent/ui_dist/)
+npm --prefix web ci
+npm --prefix web run lint && npm --prefix web test && npm --prefix web run build
 ```
 
 ## License
