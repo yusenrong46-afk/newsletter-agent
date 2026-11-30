@@ -1,35 +1,52 @@
-"""Hybrid semantic search over indexed briefing bullets, top stories, and subjects.
+"""Hybrid search over indexed briefing bullets, top stories, and subjects.
 
-Combines SQLite FTS5 (BM25 lexical ranking) with dense vector cosine similarity
-using Reciprocal Rank Fusion (RRF).
+Combines SQLite FTS5 (BM25 keyword ranking) with vector similarity using
+Reciprocal Rank Fusion (RRF).
+
+The index is a cache. Everything in it comes from saved reports and briefings, so:
+
+  - it is updated after those files are saved, and a failure here never fails a run;
+  - unchanged entries are skipped (each row stores a hash of its content);
+  - it holds vectors from exactly one embedding model at a time;
+  - searching only reads; `newsletter-agent search --reindex` rebuilds it from the files.
 
 Privacy invariant: raw email bodies are never written to disk or indexed here.
 Only fact-checked briefing bullets, top stories, and subscription subject/header
 metadata enter the search index.
 
-Live runs can embed with OpenAI's `text-embedding-3-small`; `--demo`, offline CLI
-searches, and tests use `OfflineEmbedder`, a deterministic zero-dependency vector
-stand-in based on hashed word tokens, character n-grams, and topic clusters.
+The default `OfflineEmbedder` is a deterministic, zero-dependency stand-in built
+from hashed words, character n-grams, and topic clusters. Setting
+`[search] embedder = "openai"` switches the index to `text-embedding-3-small`.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
+import operator
 import re
 import sqlite3
 import sys
+import unicodedata
 from array import array
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from . import config
-from .briefing import publication_names
 from .classify import SUBSCRIPTION_CATEGORIES
-from .store import InventoryStore, list_briefing_paths, load_latest_report
+from .store import (
+    BUSY_TIMEOUT_SECONDS,
+    InventoryStore,
+    delete_search_rows,
+    list_briefing_paths,
+    load_latest_report,
+)
 
 EMBEDDING_MODEL = "text-embedding-3-small"
 EMBEDDING_DIMS = 512
@@ -41,10 +58,17 @@ OFFLINE_EMBEDDING_DIMS = 384
 RRF_K = 60
 MIN_VECTOR_SIMILARITY = 0.05
 MAX_VECTOR_SCAN_DOCS = 20_000
+MAX_SEARCH_DAYS = 3650
 DAY_MS = 86_400_000
+EMBED_CHUNK = 512
+KV_EMBEDDING_MODEL = "search_embedding_model"
+KV_INDEX_BUILT = "search_index_built"
 
 SearchMode = Literal["hybrid", "lexical", "vector"]
 DocType = Literal["briefing_bullet", "top_story", "issue_subject"]
+
+DOC_COLUMNS = "d.doc_id, d.doc_type, d.message_id, d.publication, d.subject, d.text, d.received, d.internal_date, d.briefing_date"  # noqa: E501
+WORD = re.compile(r"[^\W_]+")
 
 STOP_WORDS = frozenset({
     "a", "about", "an", "and", "any", "are", "as", "at", "be", "been", "by",
@@ -113,6 +137,30 @@ for _concept, _words in OFFLINE_CONCEPT_CLUSTERS.items():
         _WORD_TO_CONCEPTS[_word] = (*_WORD_TO_CONCEPTS.get(_word, ()), _concept)
 
 
+# --- Text handling ------------------------------------------------------------
+
+def fold_text(text: str) -> str:
+    """Lower-case and strip accents, so "Café" and "cafe" are the same word to the offline embedder."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(char for char in decomposed if not unicodedata.combining(char)).casefold()
+
+
+def sanitize_fts_query(query: str) -> str:
+    """Turn arbitrary user text into a safe FTS5 MATCH expression.
+
+    Every word is double-quoted, so punctuation, hyphens, or FTS5 operators
+    (AND/OR/NOT/NEAR) can never cause a syntax error or change the query. Words are
+    Unicode letters and digits; the FTS5 tokenizer does its own accent folding.
+    """
+    tokens = WORD.findall(query.lower())
+    if not tokens:
+        return ""
+    meaningful = [tok for tok in tokens if tok not in STOP_WORDS and len(tok) >= 2]
+    chosen = meaningful or tokens
+    deduped = list(dict.fromkeys(chosen))[:64]
+    return " OR ".join(f'"{token}"' for token in deduped)
+
+
 # --- Data structures ----------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -131,8 +179,18 @@ class SearchDocument:
 
     @property
     def embedding_text(self) -> str:
-        parts = [self.publication, self.subject, self.text]
-        return "\n".join(part for part in parts if part)
+        return embedding_text(self.publication, self.subject, self.text)
+
+    @property
+    def content_hash(self) -> str:
+        """Changes when anything stored or searched for this entry changes."""
+        fields = (self.doc_type, self.message_id, self.publication, self.subject, self.text,
+                  self.received, str(self.internal_date), self.briefing_date)
+        return hashlib.blake2b("\x1f".join(fields).encode("utf-8"), digest_size=16).hexdigest()
+
+
+def embedding_text(publication: str, subject: str, text: str) -> str:
+    return "\n".join(part for part in (publication, subject, text) if part)
 
 
 @dataclass(frozen=True)
@@ -173,35 +231,49 @@ class SearchHit:
         }
 
 
+@dataclass
+class IndexUpdate:
+    """What one index update did."""
+
+    written: int = 0
+    removed: int = 0
+    embedded: int = 0
+    embedding_tokens: int = 0
+
+
 # --- Vector helpers -----------------------------------------------------------
 
-def normalize(vector: list[float]) -> list[float]:
+def normalize(vector: Sequence[float]) -> list[float]:
     norm = math.sqrt(sum(value * value for value in vector))
     if norm <= 0.0:
         return [0.0] * len(vector)
     return [value / norm for value in vector]
 
 
-def pack_vector(vector: list[float]) -> bytes:
+def pack_vector(vector: Sequence[float]) -> bytes:
     buf = array("f", vector)
     if sys.byteorder != "little":
         buf.byteswap()
     return buf.tobytes()
 
 
-def unpack_vector(blob: bytes) -> list[float]:
+def unpack_array(blob: bytes) -> array[float]:
     buf = array("f")
     buf.frombytes(blob)
     if sys.byteorder != "little":
         buf.byteswap()
-    return list(buf)
+    return buf
 
 
-def cosine_similarity(a: list[float], b: list[float]) -> float:
+def unpack_vector(blob: bytes) -> list[float]:
+    return list(unpack_array(blob))
+
+
+def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     """Dot product for L2-normalized vectors of equal dimension."""
     if len(a) != len(b) or not a:
         return 0.0
-    return sum(x * y for x, y in zip(a, b, strict=True))
+    return sum(map(operator.mul, a, b))
 
 
 # --- Embedders ----------------------------------------------------------------
@@ -220,6 +292,11 @@ class OfflineEmbedder:
     into a fixed L2-normalized vector via signed feature hashing (blake2b).
     """
 
+    # Below this, a vector-only match is noise. On the bundled retrieval set, made-up words
+    # score up to 0.06 and unrelated real topics up to 0.18 (shared character n-grams), while
+    # every relevant semantic match scores above 0.5. The retrieval eval checks both sides.
+    min_similarity = 0.2
+
     def __init__(self, dimensions: int = OFFLINE_EMBEDDING_DIMS):
         self.model_name = OFFLINE_EMBEDDING_MODEL
         self.dimensions = dimensions
@@ -232,7 +309,7 @@ class OfflineEmbedder:
 
     def _embed_one(self, text: str) -> list[float]:
         vec = [0.0] * self.dimensions
-        tokens = [tok for tok in re.findall(r"[a-z0-9]+", text.lower()) if len(tok) >= 2]
+        tokens = [tok for tok in WORD.findall(fold_text(text)) if len(tok) >= 2]
         if not tokens:
             return vec
 
@@ -269,7 +346,10 @@ class OfflineEmbedder:
 
 
 class OpenAIEmbedder:
-    """OpenAI `text-embedding-3-small` embedder with batching and token tracking."""
+    """OpenAI `text-embedding-3-small` embedder with batching and token tracking.
+
+    `client` must be the synchronous OpenAI client (see classify.make_sync_openai_client).
+    """
 
     def __init__(self, client: Any, model_name: str = EMBEDDING_MODEL, dimensions: int = EMBEDDING_DIMS):
         self._client = client
@@ -297,28 +377,29 @@ class OpenAIEmbedder:
         return vectors
 
 
+def _openai_embedder(client_factory: Callable[[], Any] | None) -> OpenAIEmbedder:
+    if client_factory is None:
+        from .classify import make_sync_openai_client
+
+        client_factory = make_sync_openai_client
+    return OpenAIEmbedder(client_factory())
+
+
 def resolve_embedder(
     *,
     allow_remote: bool = False,
     client_factory: Callable[[], Any] | None = None,
-) -> Embedder:
-    """Return the configured embedder. Defaults to OfflineEmbedder (zero API cost).
+) -> Embedder | None:
+    """The embedder the index should hold vectors for, or None to leave vectors alone this time.
 
-    Only returns OpenAIEmbedder when `[search] embedder = "openai"` is explicitly configured,
-    `allow_remote` is True (e.g., an approved non-demo run), and an API key or factory is available.
+    Offline unless `[search] embedder = "openai"` is set and an API key exists. With OpenAI
+    chosen, a run that may not call OpenAI (a demo, a preflight, an unapproved run) gets None:
+    its entries are indexed for keyword search now and embedded by the next run that may.
     """
-    if not allow_remote:
-        return OfflineEmbedder()
     mode = config.load_config().get("search", {}).get("embedder", "offline")
-    if mode != "openai":
+    if mode != "openai" or (client_factory is None and not config.has_api_key()):
         return OfflineEmbedder()
-    if client_factory is None:
-        if not config.has_api_key():
-            return OfflineEmbedder()
-        from .classify import make_openai_client
-
-        client_factory = make_openai_client
-    return OpenAIEmbedder(client_factory())
+    return _openai_embedder(client_factory) if allow_remote else None
 
 
 def resolve_query_embedder(
@@ -326,11 +407,20 @@ def resolve_query_embedder(
     *,
     allow_remote: bool = True,
     client_factory: Callable[[], Any] | None = None,
-) -> Embedder:
-    """Choose the query-time embedder: use OpenAI only if opted in AND matching vectors are indexed."""
-    if not allow_remote or index.stored_embedding_models().get(EMBEDDING_MODEL, 0) == 0:
+) -> Embedder | None:
+    """The embedder that matches the vectors in the index, or None when it cannot be used now.
+
+    None means the search falls back to keywords only; it never mixes models.
+    """
+    model = index.embedding_model()
+    if model in (None, OFFLINE_EMBEDDING_MODEL):
         return OfflineEmbedder()
-    return resolve_embedder(allow_remote=True, client_factory=client_factory)
+    still_chosen = config.load_config().get("search", {}).get("embedder", "offline") == "openai"
+    if model != EMBEDDING_MODEL or not allow_remote or not still_chosen:
+        return None
+    if client_factory is None and not config.has_api_key():
+        return None
+    return _openai_embedder(client_factory)
 
 
 # --- Document extraction (privacy-safe) ---------------------------------------
@@ -371,7 +461,7 @@ def extract_briefing_documents(briefing: dict) -> list[SearchDocument]:
         pubs = [str(p) for p in story.get("publications", []) if p]
         bullets = story.get("bullets", [])
         bullet_texts = [str(b.get("text", "")).strip() for b in bullets if b.get("text")]
-        msg_ids = sorted({str(b["source_message_id"]) for b in bullets if b.get("source_message_id")})
+        msg_ids = sorted({str(b["message_id"]) for b in bullets if b.get("message_id")})
         combined = headline
         if bullet_texts:
             combined = f"{headline} — {' '.join(bullet_texts)}"
@@ -391,6 +481,8 @@ def extract_briefing_documents(briefing: dict) -> list[SearchDocument]:
 
 def extract_inventory_documents(report: dict) -> list[SearchDocument]:
     """Extract subscription issue subjects/headers from an inventory report (no email bodies)."""
+    from .briefing import publication_names  # Imported here: briefing builds on inventory, which updates the index.
+
     names = publication_names(report)
     docs: list[SearchDocument] = []
     for message in report.get("messages", []):
@@ -419,24 +511,12 @@ def extract_inventory_documents(report: dict) -> list[SearchDocument]:
     return docs
 
 
-# --- FTS5 query sanitization --------------------------------------------------
-
-def sanitize_fts_query(query: str) -> str:
-    """Turn arbitrary user text into a safe FTS5 MATCH expression.
-
-    Every token is double-quoted so punctuation, hyphens, or FTS5 operators
-    (AND/OR/NOT/NEAR) can never cause a syntax error or query injection.
-    """
-    tokens = re.findall(r"[a-zA-Z0-9]+", query.lower())
-    if not tokens:
-        return ""
-    meaningful = [tok for tok in tokens if tok not in STOP_WORDS and len(tok) >= 2]
-    chosen = meaningful or tokens
-    deduped = list(dict.fromkeys(chosen))[:64]
-    return " OR ".join(f'"{token}"' for token in deduped)
-
-
 # --- Hybrid search index ------------------------------------------------------
+
+def _chunks(items: Sequence[Any], size: int = 500) -> Iterable[Sequence[Any]]:
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+
 
 class HybridSearchIndex:
     """SQLite FTS5 + dense vector index fused with Reciprocal Rank Fusion."""
@@ -447,128 +527,164 @@ class HybridSearchIndex:
         else:
             self._conn = store_or_connection
 
+    # --- Bookkeeping -------------------------------------------------------------
+
+    def _kv_get(self, name: str) -> Any:
+        row = self._conn.execute("SELECT value FROM kv WHERE name = ?", (name,)).fetchone()
+        if row is None:
+            return None
+        try:
+            return json.loads(row[0])
+        except json.JSONDecodeError:
+            return None
+
+    def _kv_set(self, name: str, value: Any) -> None:
+        self._conn.execute("INSERT OR REPLACE INTO kv (name, value) VALUES (?, ?)", (name, json.dumps(value)))
+
     def count_documents(self) -> int:
         return int(self._conn.execute("SELECT COUNT(*) FROM search_docs").fetchone()[0])
 
+    def embedding_model(self) -> str | None:
+        """The one model whose vectors the index holds, or None before anything was embedded."""
+        value = self._kv_get(KV_EMBEDDING_MODEL)
+        return value if isinstance(value, str) else None
+
     def stored_embedding_models(self) -> dict[str, int]:
-        rows = self._conn.execute("SELECT model, COUNT(*) FROM search_embeddings GROUP BY model").fetchall()
-        return {str(model): int(count) for model, count in rows}
+        count = int(self._conn.execute("SELECT COUNT(*) FROM search_embeddings").fetchone()[0])
+        model = self.embedding_model()
+        return {model: count} if model and count else {}
+
+    # --- Writing -----------------------------------------------------------------
 
     def upsert_documents(self, docs: list[SearchDocument], embedder: Embedder | None = None) -> int:
-        """Insert or update documents in search_docs, search_fts, and optionally search_embeddings."""
-        if not docs:
-            return 0
-        vectors = embedder.embed([doc.embedding_text for doc in docs]) if embedder is not None else None
-        for idx, doc in enumerate(docs):
-            self._conn.execute(
-                """
-                INSERT OR REPLACE INTO search_docs
-                    (doc_id, doc_type, message_id, publication, subject, text, received, internal_date, briefing_date)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    doc.doc_id, doc.doc_type, doc.message_id, doc.publication, doc.subject,
-                    doc.text, doc.received, doc.internal_date, doc.briefing_date,
-                ),
-            )
-            self._conn.execute("DELETE FROM search_fts WHERE doc_id = ?", (doc.doc_id,))
-            self._conn.execute(
-                "INSERT INTO search_fts (doc_id, publication, subject, text) VALUES (?, ?, ?, ?)",
-                (doc.doc_id, doc.publication, doc.subject, doc.text),
-            )
-            if vectors is not None and embedder is not None:
-                self._conn.execute(
-                    """
-                    INSERT OR REPLACE INTO search_embeddings (doc_id, model, dims, vector)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    (doc.doc_id, embedder.model_name, embedder.dimensions, pack_vector(vectors[idx])),
-                )
-        self._conn.commit()
-        return len(docs)
+        """Add new entries and rewrite changed ones; unchanged entries are not touched.
 
-    def ensure_embeddings(self, embedder: Embedder) -> int:
-        """Embed any indexed documents that do not yet have a vector for `embedder.model_name`."""
-        rows = self._conn.execute(
-            """
-            SELECT d.doc_id, d.publication, d.subject, d.text
-            FROM search_docs d
-            LEFT JOIN search_embeddings e
-                ON e.doc_id = d.doc_id AND e.model = ?
-            WHERE e.doc_id IS NULL
-            """,
-            (embedder.model_name,),
-        ).fetchall()
-        if not rows:
-            return 0
-        texts = ["\n".join(part for part in (pub, subj, text) if part) for _, pub, subj, text in rows]
-        vectors = embedder.embed(texts)
-        self._conn.executemany(
-            "INSERT OR REPLACE INTO search_embeddings (doc_id, model, dims, vector) VALUES (?, ?, ?, ?)",
-            [
-                (doc_id, embedder.model_name, embedder.dimensions, pack_vector(vec))
-                for (doc_id, _, _, _), vec in zip(rows, vectors, strict=True)
-            ],
-        )
+        Returns how many rows were written. With an embedder, also fills in missing vectors.
+        """
+        written = 0
+        latest = {doc.doc_id: doc for doc in docs}  # A repeated ID keeps its last version.
+        existing: dict[str, tuple[int, str]] = {}
+        for batch in _chunks(list(latest)):
+            marks = ",".join("?" for _ in batch)
+            for row_id, doc_id, content_hash in self._conn.execute(
+                    f"SELECT id, doc_id, content_hash FROM search_docs WHERE doc_id IN ({marks})", batch):
+                existing[doc_id] = (row_id, content_hash)
+        for doc in latest.values():
+            content_hash = doc.content_hash
+            known = existing.get(doc.doc_id)
+            if known and known[1] == content_hash:
+                continue
+            values = (doc.doc_type, doc.message_id, doc.publication, doc.subject, doc.text,
+                      doc.received, doc.internal_date, doc.briefing_date, content_hash)
+            if known:
+                row_id = known[0]
+                self._conn.execute(
+                    "UPDATE search_docs SET doc_type = ?, message_id = ?, publication = ?, subject = ?, text = ?, "
+                    "received = ?, internal_date = ?, briefing_date = ?, content_hash = ? WHERE id = ?",
+                    (*values, row_id))
+                self._conn.execute("DELETE FROM search_fts WHERE rowid = ?", (row_id,))
+                self._conn.execute("DELETE FROM search_embeddings WHERE id = ?", (row_id,))
+            else:
+                row_id = self._conn.execute(
+                    "INSERT INTO search_docs (doc_id, doc_type, message_id, publication, subject, text, received, "
+                    "internal_date, briefing_date, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (doc.doc_id, *values)).lastrowid
+            self._conn.execute("INSERT INTO search_fts (rowid, publication, subject, text) VALUES (?, ?, ?, ?)",
+                               (row_id, doc.publication, doc.subject, doc.text))
+            written += 1
         self._conn.commit()
+        if embedder is not None:
+            self.embed_missing(embedder)
+        return written
+
+    def embed_missing(self, embedder: Embedder) -> int:
+        """Give every entry a vector from `embedder`. Vectors from a different model are dropped first."""
+        if self.embedding_model() != embedder.model_name:
+            self._conn.execute("DELETE FROM search_embeddings")
+            self._kv_set(KV_EMBEDDING_MODEL, embedder.model_name)
+            self._conn.commit()
+        rows = self._conn.execute(
+            "SELECT d.id, d.publication, d.subject, d.text FROM search_docs d "
+            "LEFT JOIN search_embeddings e ON e.id = d.id WHERE e.id IS NULL").fetchall()
+        for batch in _chunks(rows, EMBED_CHUNK):
+            vectors = embedder.embed([embedding_text(pub, subject, text) for _, pub, subject, text in batch])
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO search_embeddings (id, vector) VALUES (?, ?)",
+                [(row[0], pack_vector(vector)) for row, vector in zip(batch, vectors, strict=True)])
+            self._conn.commit()  # Per chunk, so an interrupted run keeps (and never re-buys) finished chunks.
         return len(rows)
 
-    def index_briefing(self, briefing: dict, embedder: Embedder | None = None) -> int:
-        docs = extract_briefing_documents(briefing)
-        return self.upsert_documents(docs, embedder=embedder or OfflineEmbedder())
+    def clear(self) -> None:
+        """Empty the index. Only `--reindex` does this; the entries come back from saved files."""
+        for table in ("search_fts", "search_embeddings", "search_docs"):
+            self._conn.execute(f"DELETE FROM {table}")
+        self._conn.execute("DELETE FROM kv WHERE name IN (?, ?)", (KV_EMBEDDING_MODEL, KV_INDEX_BUILT))
+        self._conn.commit()
 
-    def index_inventory(self, report: dict, embedder: Embedder | None = None) -> int:
-        docs = extract_inventory_documents(report)
-        return self.upsert_documents(docs, embedder=embedder or OfflineEmbedder())
+    def index_briefing(self, briefing: dict, embedder: Embedder | None = None) -> IndexUpdate:
+        """Make the index match this briefing: its entries replace what an earlier run of the
+        same day's stories, or the same issues' bullets, left behind."""
+        docs = extract_briefing_documents(briefing)
+        keep = {doc.doc_id for doc in docs}
+        briefing_date = str(briefing.get("generated_at", ""))[:10]
+        stale: list[int] = []
+        if briefing_date:
+            stale += [row_id for row_id, doc_id in self._conn.execute(
+                "SELECT id, doc_id FROM search_docs WHERE doc_type = 'top_story' AND briefing_date = ?",
+                (briefing_date,)) if doc_id not in keep]
+        message_ids = sorted({str(issue.get("message_id", "")) for section in briefing.get("sections", [])
+                              for issue in section.get("issues", [])} - {""})
+        for batch in _chunks(message_ids):
+            marks = ",".join("?" for _ in batch)
+            stale += [row_id for row_id, doc_id in self._conn.execute(
+                f"SELECT id, doc_id FROM search_docs WHERE doc_type = 'briefing_bullet' AND message_id IN ({marks})",
+                batch) if doc_id not in keep]
+        delete_search_rows(self._conn, stale)
+        return IndexUpdate(written=self.upsert_documents(docs, embedder=embedder), removed=len(stale))
+
+    def index_inventory(self, report: dict, embedder: Embedder | None = None) -> IndexUpdate:
+        """Add the report's subscription subjects. Nothing is removed: a short-window run (a
+        briefing) must not drop the subjects of a longer inventory; retention prunes old ones."""
+        return IndexUpdate(written=self.upsert_documents(extract_inventory_documents(report), embedder=embedder))
+
+    # --- Reading -----------------------------------------------------------------
 
     def _filter_clauses(
         self,
         *,
-        alias: str,
         publication: str | None,
         since_ms: int | None,
         doc_types: tuple[str, ...] | None,
     ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
-        if publication:
-            clauses.append(f"LOWER({alias}.publication) LIKE ?")
-            params.append(f"%{publication.strip().lower()}%")
+        if publication and publication.strip():
+            escaped = publication.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            clauses.append("d.publication LIKE ? ESCAPE '\\'")
+            params.append(f"%{escaped}%")
         if since_ms is not None:
-            clauses.append(f"{alias}.internal_date >= ?")
+            clauses.append("d.internal_date >= ?")
             params.append(since_ms)
         if doc_types:
             placeholders = ",".join("?" for _ in doc_types)
-            clauses.append(f"{alias}.doc_type IN ({placeholders})")
+            clauses.append(f"d.doc_type IN ({placeholders})")
             params.extend(doc_types)
-        return (" AND ".join(clauses), params)
+        return ("".join(f" AND {clause}" for clause in clauses), params)
 
     def _lexical_candidates(
-        self,
-        query: str,
-        *,
-        publication: str | None,
-        since_ms: int | None,
-        doc_types: tuple[str, ...] | None,
-        pool_size: int,
+        self, query: str, where_extra: str, extra_params: list[Any], pool_size: int,
     ) -> tuple[dict[str, int], dict[str, tuple[Any, ...]]]:
         fts_query = sanitize_fts_query(query)
         if not fts_query:
             return {}, {}
-        where_extra, extra_params = self._filter_clauses(
-            alias="d", publication=publication, since_ms=since_ms, doc_types=doc_types,
-        )
-        where_sql = f"search_fts MATCH ?{f' AND {where_extra}' if where_extra else ''}"
-        # search_fts has 4 columns: (doc_id UNINDEXED, publication, subject, text).
-        # FTS5 bm25() expects one weight per column including UNINDEXED columns.
+        # bm25() takes one weight per column: publication, subject, text.
         rows = self._conn.execute(
             f"""
-            SELECT d.doc_id, d.doc_type, d.message_id, d.publication, d.subject, d.text,
-                   d.received, d.internal_date, d.briefing_date
+            SELECT {DOC_COLUMNS}
             FROM search_fts
-            JOIN search_docs d ON d.doc_id = search_fts.doc_id
-            WHERE {where_sql}
-            ORDER BY bm25(search_fts, 0.0, 2.0, 1.5, 1.0) ASC, d.internal_date DESC
+            JOIN search_docs d ON d.id = search_fts.rowid
+            WHERE search_fts MATCH ?{where_extra}
+            ORDER BY bm25(search_fts, 2.0, 1.5, 1.0) ASC, d.internal_date DESC
             LIMIT ?
             """,
             [fts_query, *extra_params, pool_size],
@@ -582,38 +698,27 @@ class HybridSearchIndex:
         return ranks, docs_by_id
 
     def _vector_candidates(
-        self,
-        query: str,
-        *,
-        embedder: Embedder,
-        publication: str | None,
-        since_ms: int | None,
-        doc_types: tuple[str, ...] | None,
-        pool_size: int,
+        self, query: str, embedder: Embedder, where_extra: str, extra_params: list[Any], pool_size: int,
     ) -> tuple[dict[str, int], dict[str, float], dict[str, tuple[Any, ...]]]:
-        if isinstance(embedder, OfflineEmbedder):
-            self.ensure_embeddings(embedder)
-        query_vec = embedder.embed([query])[0]
-        where_extra, extra_params = self._filter_clauses(
-            alias="d", publication=publication, since_ms=since_ms, doc_types=doc_types,
-        )
-        where_sql = f"e.model = ?{f' AND {where_extra}' if where_extra else ''}"
+        if embedder.model_name != self.embedding_model():
+            return {}, {}, {}  # Vectors from another model cannot be compared with this query.
+        query_vec = array("f", embedder.embed([query])[0])
+        floor = float(getattr(embedder, "min_similarity", MIN_VECTOR_SIMILARITY))
         rows = self._conn.execute(
             f"""
-            SELECT d.doc_id, d.doc_type, d.message_id, d.publication, d.subject, d.text,
-                   d.received, d.internal_date, d.briefing_date, e.vector
+            SELECT {DOC_COLUMNS}, e.vector
             FROM search_embeddings e
-            JOIN search_docs d ON d.doc_id = e.doc_id
-            WHERE {where_sql}
+            JOIN search_docs d ON d.id = e.id
+            WHERE 1 = 1{where_extra}
             ORDER BY d.internal_date DESC
             LIMIT ?
             """,
-            [embedder.model_name, *extra_params, MAX_VECTOR_SCAN_DOCS],
+            [*extra_params, MAX_VECTOR_SCAN_DOCS],
         ).fetchall()
         scored: list[tuple[float, tuple[Any, ...]]] = []
         for row in rows:
-            sim = cosine_similarity(query_vec, unpack_vector(row[9]))
-            if sim >= MIN_VECTOR_SIMILARITY:
+            sim = cosine_similarity(query_vec, unpack_array(row[9]))
+            if sim >= floor:
                 scored.append((sim, row[:9]))
         scored.sort(key=lambda item: (-item[0], -int(item[1][7]), str(item[1][0])))
         ranks: dict[str, int] = {}
@@ -638,16 +743,24 @@ class HybridSearchIndex:
         limit: int = 8,
         now_ms: int | None = None,
     ) -> list[SearchHit]:
-        """Search indexed documents using lexical BM25, dense vectors, or hybrid RRF."""
+        """Search indexed documents using lexical BM25, dense vectors, or hybrid RRF. Read-only.
+
+        Without an `embedder`, the offline one is used when the index holds offline vectors.
+        If the index holds another model's vectors, the vector half is skipped.
+        """
         cleaned = query.strip()
         if not cleaned or limit < 1:
             return []
         if mode not in ("hybrid", "lexical", "vector"):
             raise ValueError(f"Unknown search mode: {mode!r}. Choose hybrid, lexical, or vector.")
+        if days is not None and not 1 <= days <= MAX_SEARCH_DAYS:
+            raise ValueError(f"days must be between 1 and {MAX_SEARCH_DAYS}.")
 
         ref_ms = now_ms if now_ms is not None else int(datetime.now(UTC).timestamp() * 1000)
         since_ms = ref_ms - days * DAY_MS if days is not None else None
         pool_size = max(limit * 5, 40)
+        where_extra, extra_params = self._filter_clauses(
+            publication=publication, since_ms=since_ms, doc_types=doc_types)
 
         lex_ranks: dict[str, int] = {}
         vec_ranks: dict[str, int] = {}
@@ -655,17 +768,12 @@ class HybridSearchIndex:
         docs_by_id: dict[str, tuple[Any, ...]] = {}
 
         if mode in ("hybrid", "lexical"):
-            lex_ranks, lex_docs = self._lexical_candidates(
-                cleaned, publication=publication, since_ms=since_ms, doc_types=doc_types, pool_size=pool_size,
-            )
+            lex_ranks, lex_docs = self._lexical_candidates(cleaned, where_extra, extra_params, pool_size)
             docs_by_id.update(lex_docs)
 
         if mode in ("hybrid", "vector"):
-            active_embedder = embedder or OfflineEmbedder()
             vec_ranks, vec_scores, vec_docs = self._vector_candidates(
-                cleaned, embedder=active_embedder, publication=publication,
-                since_ms=since_ms, doc_types=doc_types, pool_size=pool_size,
-            )
+                cleaned, embedder or OfflineEmbedder(), where_extra, extra_params, pool_size)
             docs_by_id.update(vec_docs)
 
         hits: list[SearchHit] = []
@@ -713,44 +821,187 @@ class HybridSearchIndex:
         return hits[:limit]
 
 
-def sync_saved_artifacts_to_index(store: InventoryStore, embedder: Embedder | None = None) -> int:
-    """Populate the search index from any saved latest report and dated briefings if needed."""
-    index = HybridSearchIndex(store)
-    active = embedder or OfflineEmbedder()
-    indexed = 0
-    report = load_latest_report()
-    if report:
-        indexed += index.index_inventory(report, embedder=active)
+# --- Keeping the index in step with saved files --------------------------------
+
+def _is_default_store(store: InventoryStore) -> bool:
+    # Compared by path only: asking config for the folder would create it, even during a demo.
+    return store.directory.resolve() == (config.app_home() / "inventory").resolve()
+
+
+def _index_saved_files(index: HybridSearchIndex) -> IndexUpdate:
+    """Index the latest saved report and every saved briefing. Damaged files are skipped."""
+    total = IndexUpdate()
+    updates = []
+    with suppress(OSError, json.JSONDecodeError):
+        report = load_latest_report()
+        if report:
+            updates.append(index.index_inventory(report))
     for path in list_briefing_paths():
         try:
             briefing = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        indexed += index.index_briefing(briefing, embedder=active)
-    return indexed
+        if isinstance(briefing, dict):
+            updates.append(index.index_briefing(briefing))
+    for update in updates:
+        total.written += update.written
+        total.removed += update.removed
+    return total
 
+
+def ensure_index_built(store: InventoryStore) -> IndexUpdate:
+    """Once per database (a new one, or one whose search tables an upgrade dropped), index the
+    files already saved. Only the normal data folder has saved files; any other store (a demo,
+    a test) starts empty."""
+    index = HybridSearchIndex(store)
+    if index._kv_get(KV_INDEX_BUILT):
+        return IndexUpdate()
+    update = _index_saved_files(index) if _is_default_store(store) else IndexUpdate()
+    index._kv_set(KV_INDEX_BUILT, True)
+    store.connection.commit()
+    return update
+
+
+def _embed(index: HybridSearchIndex, embedder: Embedder | None, update: IndexUpdate) -> IndexUpdate:
+    if embedder is not None:
+        update.embedded = index.embed_missing(embedder)
+        update.embedding_tokens = int(getattr(embedder, "usage", {}).get("total_tokens", 0))
+    return update
+
+
+def update_index(
+    store: InventoryStore,
+    *,
+    report: dict | None = None,
+    briefing: dict | None = None,
+    allow_remote: bool = False,
+    client_factory: Callable[[], Any] | None = None,
+) -> IndexUpdate:
+    """Bring the index up to date with a report and/or briefing that was just saved."""
+    index = HybridSearchIndex(store)
+    total = ensure_index_built(store)
+    for update in ([index.index_inventory(report)] if report else []) + (
+            [index.index_briefing(briefing)] if briefing else []):
+        total.written += update.written
+        total.removed += update.removed
+    store.connection.commit()
+    return _embed(index, resolve_embedder(allow_remote=allow_remote, client_factory=client_factory), total)
+
+
+def update_index_safely(store: InventoryStore, **kwargs: Any) -> IndexUpdate | None:
+    """update_index for the end of a run. The index is a cache that can be rebuilt, so no
+    failure here may fail the run or hide its report: say so in one line and carry on."""
+    try:
+        update = update_index(store, **kwargs)
+    except Exception as error:  # noqa: BLE001
+        with suppress(sqlite3.Error):
+            store.connection.rollback()
+        print(f"Search index not updated ({type(error).__name__}). "
+              "Rebuild it any time with: newsletter-agent search --reindex", file=sys.stderr)
+        return None
+    if update.embedding_tokens:
+        print(f"Search index: {update.embedded} new entries embedded with OpenAI "
+              f"({update.embedding_tokens:,} tokens).")
+    return update
+
+
+def rebuild_index(store: InventoryStore, *, allow_remote: bool = True,
+                  client_factory: Callable[[], Any] | None = None) -> IndexUpdate:
+    """Throw the index away and build it again from the saved report and briefings."""
+    index = HybridSearchIndex(store)
+    index.clear()
+    update = ensure_index_built(store)
+    return _embed(index, resolve_embedder(allow_remote=allow_remote, client_factory=client_factory), update)
+
+
+# --- Read-only search for servers and agents -----------------------------------
+
+class SearchService:
+    """Search a store's database from any thread, without ever writing to it.
+
+    Each call opens its own read-only connection, so it is safe to run in a worker thread
+    while another connection (a run in progress, the server itself) writes.
+    """
+
+    def __init__(self, database_path: Path, *, allow_remote: bool = True,
+                 client_factory: Callable[[], Any] | None = None):
+        self.database_path = Path(database_path)
+        self.allow_remote = allow_remote
+        self.client_factory = client_factory
+
+    def _open(self) -> sqlite3.Connection:
+        uri = f"{self.database_path.resolve().as_uri()}?mode=ro"
+        return sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_SECONDS)
+
+    def count_documents(self) -> int:
+        try:
+            with closing(self._open()) as connection:
+                return HybridSearchIndex(connection).count_documents()
+        except sqlite3.Error:
+            return 0
+
+    def embedding_models(self) -> dict[str, int]:
+        try:
+            with closing(self._open()) as connection:
+                return HybridSearchIndex(connection).stored_embedding_models()
+        except sqlite3.Error:
+            return {}
+
+    def search(self, query: str, *, mode: SearchMode = "hybrid", publication: str | None = None,
+               days: int | None = None, limit: int = 8, now_ms: int | None = None) -> list[SearchHit]:
+        with closing(self._open()) as connection:
+            index = HybridSearchIndex(connection)
+            embedder = None
+            if mode != "lexical":
+                embedder = resolve_query_embedder(
+                    index, allow_remote=self.allow_remote, client_factory=self.client_factory)
+                if embedder is None:
+                    if mode == "vector":
+                        return []
+                    mode = "lexical"
+            return index.search(query, mode=mode, embedder=embedder, publication=publication,
+                                days=days, limit=limit, now_ms=now_ms)
+
+    async def search_async(self, query: str, **kwargs: Any) -> list[SearchHit]:
+        """Run the search in a worker thread, so a slow scan never stalls the event loop."""
+        return await asyncio.to_thread(lambda: self.search(query, **kwargs))
+
+
+# --- CLI ----------------------------------------------------------------------
 
 def run_search_command(
-    query: str,
+    query: str | None,
     publication: str | None = None,
     days: int | None = None,
     mode: SearchMode = "hybrid",
     limit: int = 8,
     as_json: bool = False,
+    reindex: bool = False,
 ) -> int:
     """CLI handler for `newsletter-agent search`."""
     store = InventoryStore()
+    hits: list[SearchHit] = []
     try:
         index = HybridSearchIndex(store)
-        if index.count_documents() == 0:
-            sync_saved_artifacts_to_index(store)
+        if reindex:
+            try:
+                update = rebuild_index(store)
+            except Exception as error:  # noqa: BLE001 - say what happened without echoing private text
+                print(f"The index was rebuilt for keyword search, but embedding failed ({type(error).__name__}). "
+                      "Run `newsletter-agent search --reindex` again to finish.", file=sys.stderr)
+                return 1
+            print(f"Search index rebuilt: {index.count_documents()} entries"
+                  + (f", {update.embedding_tokens:,} OpenAI embedding tokens." if update.embedding_tokens else "."))
+            if not query:
+                return 0
+        else:
+            # Also embeds entries added while OpenAI was off limits (a preflight, say). Never fatal.
+            update_index_safely(store, allow_remote=True)
         if index.count_documents() == 0:
             print("No indexed briefings or inventory yet. Run `newsletter-agent inventory`, `brief`, or `demo`.")
             return 1
-        active_embedder = resolve_query_embedder(index)
-        hits = index.search(
-            query, mode=mode, embedder=active_embedder, publication=publication, days=days, limit=limit,
-        )
+        hits = SearchService(store.database_path).search(
+            query or "", mode=mode, publication=publication, days=days, limit=limit)
     finally:
         store.close()
 

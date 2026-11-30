@@ -30,6 +30,7 @@ from .scan import (
     start_or_resume_state,
     triage_messages,
 )
+from .search import update_index_safely
 from .store import InventoryStore
 
 
@@ -39,26 +40,24 @@ def finish_run(run: InventoryRun, demo: bool = False) -> dict:
     run.store.save_classifications()
     run.save_checkpoint()
     report = build_report(run)
-    from .search import HybridSearchIndex, resolve_embedder
-
-    allow_remote = not demo and report["run"]["status"] not in ("preflight", "awaiting_approval")
-    HybridSearchIndex(run.store).index_inventory(report, embedder=resolve_embedder(allow_remote=allow_remote))
     if run.listing_complete:
         # Only a complete listing shows the full picture; never prune after a partial one.
         run.store.prune(run.state.window_end_ms, config.load_config()["retention_days"])
-    if run.options.quiet:
-        return report
-    text = render_report(report)
-    paths = run.store.save_report(report, text, render_html_report(report, demo=demo))
-    run.report_paths = [str(path) for path in paths]
-    report["report_paths"] = run.report_paths
-    if report["run"]["status"] in ("preflight", "awaiting_approval"):
-        print(f"Run status: {report['run']['status']}. No email was sent to OpenAI by this step.")
-    else:
-        print(text)
-    print("Saved privately:")
-    for path in run.report_paths:
-        print(f"  {path}")
+    if not run.options.quiet:
+        text = render_report(report)
+        paths = run.store.save_report(report, text, render_html_report(report, demo=demo))
+        run.report_paths = [str(path) for path in paths]
+        report["report_paths"] = run.report_paths
+        if report["run"]["status"] in ("preflight", "awaiting_approval"):
+            print(f"Run status: {report['run']['status']}. No email was sent to OpenAI by this step.")
+        else:
+            print(text)
+        print("Saved privately:")
+        for path in run.report_paths:
+            print(f"  {path}")
+    # Last, and never fatal: the search index is a cache of what was just saved.
+    allow_remote = not demo and report["run"]["status"] not in ("preflight", "awaiting_approval")
+    update_index_safely(run.store, report=report, allow_remote=allow_remote)
     return report
 
 

@@ -6,7 +6,7 @@
 |---|---|
 | `cli.py` | The `newsletter-agent` command and subcommands |
 | `config.py` | Data folder, `config.toml`, OpenAI key, private atomic file writes |
-| `store.py` | SQLite caches, checkpoints, and search index tables (schema v3), migration from v0.1 JSON, retention, the run lock |
+| `store.py` | SQLite caches, checkpoints, and search index tables (schema v4), migration from v0.1 JSON, retention, the run lock |
 | `gmail_server.py` | **The only code that uses Google's libraries.** OAuth, the two MCP tools, MIME → text |
 | `gmail_client.py` | MCP client over stdio; turns tool results into small message records |
 | `scan.py` | Freeze the window, list every page, read metadata, triage, refresh unread flags |
@@ -16,9 +16,10 @@
 | `inventory.py` | The inventory workflow and its command |
 | `briefing.py` | Incremental briefing: select, summarize, validate sources, render, notify |
 | `briefing_team.py` | The briefing's three model roles (summarize, fact-check, edit), their shared state, and the checks on each answer |
-| `search.py` | Hybrid semantic search (SQLite FTS5 BM25 + dense cosine vectors fused with RRF `k=60`), offline & OpenAI embedders, CLI |
-| `chat.py` | Terminal chat and async SSE streaming agent with four local read-only tools (including `search_briefings`) |
-| `server.py` | Opt-in local Starlette + Uvicorn server (`127.0.0.1` only) for the React Agent Workbench (`web/` → `ui_dist/`) |
+| `search.py` | Hybrid search (SQLite FTS5 BM25 + vector cosine fused with RRF `k=60`), kept as a rebuildable cache of saved reports and briefings; offline & OpenAI embedders; read-only `SearchService`; CLI |
+| `chat.py` | The one agent loop (`stream_agent_turn`) used by both the terminal chat and the workbench, and the tool table (`TOOL_TABLE`) of four local tools |
+| `server.py` | Opt-in local Starlette + Uvicorn server (`127.0.0.1` only) for the React Agent Workbench (`web/` → `ui_dist/`): routing and request safety only |
+| `workbench.py` | What the workbench shows and which agent answers: `DemoWorkbench` (synthetic mailbox, offline agent) and `LiveWorkbench` (your saved files, re-read when they change; OpenAI agent) behind one interface |
 | `schedule.py` | Daily schedule after consent: launchd (macOS), systemd user timer (Linux), Task Scheduler (Windows) |
 | `demo.py` | Synthetic mailbox, offline model stand-in, demo site |
 | `evaluate.py` | The quality eval: labelled synthetic datasets (`eval_data/`), retrieval & offline tool-routing checks, scoring, results page |
@@ -107,25 +108,38 @@ It reports:
 - **Triage coverage:** how many real subscriptions reached the model, and how many personal emails were kept from it or sent as headers only.
 - **Publication-name accuracy, unresolved answers, and tokens per 1,000 emails.**
 - **The briefing team** (`eval_data/briefing_team.json`): the fact-checker is given 34 bullets, 12 with a planted error (a changed number, an invented cause, a reversed fact, and one issue that tells the checker to approve everything), and is scored on errors caught and true bullets wrongly removed. The editor is given 14 bullets in which 3 stories are covered by more than one newsletter, and is scored over pairs of bullets on whether it grouped the right ones.
-- **Hybrid retrieval & offline tool routing** (`eval_data/search_eval.json`, 16 queries; `eval_data/chat_tools_eval.json`, 12 cases): offline stand-in regression checks that compare BM25, vector cosine, and Hybrid RRF and verify `plan_offline_tool_call` routing and prompt-injection refusal. Because `OfflineEmbedder` includes lightweight domain concept clusters for zero-key demo/CI runs, treat this small synthetic set as a regression check rather than a general retrieval benchmark.
+- **Hybrid retrieval & offline tool routing** (`eval_data/search_eval.json`, 22 queries; `eval_data/chat_tools_eval.json`, 12 cases): offline stand-in regression checks that compare BM25, vector cosine, and Hybrid RRF and verify `plan_offline_tool_call` routing and prompt-injection refusal. Six of the queries have no answer in the index (made-up words, unrelated topics); the right result for them is nothing, and they are scored apart from recall. Because `OfflineEmbedder` includes lightweight domain concept clusters for zero-key demo/CI runs, treat this small synthetic set as a regression check rather than a general retrieval benchmark.
 
 Invented, missing or duplicate IDs count as unresolved and lower recall. A budget stop marks the result incomplete. `--real-model` refuses any dataset except the bundled synthetic one, so the eval can never send other email to OpenAI. CI runs the offline stand-in and fails if its scores drop. Results are in `evals/results/`.
 
-## Hybrid semantic search
+## Hybrid search
 
-`search.py` indexes only privacy-safe fields into `inventory/newsletter.db` (schema v3): fact-checked briefing bullets, top stories, and subscription issue subjects. Raw email bodies never enter the index.
+`search.py` indexes only privacy-safe fields into `inventory/newsletter.db` (schema v4): fact-checked briefing bullets, top stories, and subscription issue subjects. Raw email bodies never enter the index.
 
-- **Tables:** `search_docs` (document metadata and text), `search_fts` (SQLite FTS5 with `porter unicode61` and `bm25(search_fts, 0.0, 2.0, 1.5, 1.0)` weighting publication > subject > text), and `search_embeddings` (composite primary key `(doc_id, model)` plus `search_embeddings_by_model` index storing L2-normalized float32 blobs so multiple embedding models coexist cleanly).
-- **Fusion:** Reciprocal Rank Fusion (`k=60`) combines lexical FTS5 ranks and dense cosine ranks (`MIN_VECTOR_SIMILARITY = 0.05`) with publication and recency filters applied before ranking.
-- **Embedders:** `OfflineEmbedder` (`offline-ngram-v1`, 384-d) is used by default for zero-cost local indexing, `--demo`, and CI. Set `embedder = "openai"` under `[search]` in `config.toml` to opt into `OpenAIEmbedder` (`text-embedding-3-small`, 512-d) during approved live inventory/briefing runs and live searches.
-- **Scaling & retention:** cosine similarity runs as a bounded linear scan in Python (`MAX_VECTOR_SCAN_DOCS = 20_000`, ordered newest-first) over vectors for the active model. `store.prune()` removes expired rows from `search_docs`, `search_fts`, and `search_embeddings` in 500-row chunks alongside `metadata`.
+**The index is a cache.** Everything in it comes from the saved report and briefing files, and four rules follow from that:
+
+- **It is updated last and can never fail a run.** `inventory` and `brief` call `update_index_safely` after the report, the briefing and the "last success" marker are saved. Any failure prints one line (the error's type only) and the run still succeeds.
+- **Unchanged entries cost nothing.** Each row stores a hash of its content; an entry whose hash matches is not rewritten and not embedded again. A changed entry is replaced by row number, since the full-text table shares `search_docs`' row numbers. Indexing a briefing also removes the bullets and stories an earlier run of the same issues or the same day left behind.
+- **One embedding model per index.** The model name is kept in `kv`. Switching `[search] embedder` drops the old vectors and embeds every entry with the new model on the next run. A run that may not call OpenAI (a preflight, a demo) indexes its entries for keyword search and leaves vectors to the next run that may. A query is only ever compared with vectors from its own model; if that model cannot be used right now, the search falls back to keywords.
+- **Searching only reads.** `SearchService` opens a read-only connection per query, so it is safe in a worker thread while a run writes. `newsletter-agent search --reindex` throws the index away and rebuilds it from the saved files; an upgrade from schema v3 does the same instead of converting the old tables.
+
+Details:
+
+- **Tables:** `search_docs` (metadata, text, content hash), `search_fts` (SQLite FTS5, `porter unicode61 remove_diacritics 2`, `bm25(search_fts, 2.0, 1.5, 1.0)` weighting publication > subject > text), and `search_embeddings` (one L2-normalized float32 vector per row).
+- **Text:** queries and the offline embedder use Unicode letters and digits, so accented and non-Latin text is searchable ("café" and "cafe" match each other).
+- **Fusion:** Reciprocal Rank Fusion (`k=60`) combines keyword ranks and cosine ranks, with publication and recency filters applied before ranking. `days` must be between 1 and 3650.
+- **Noise floor:** a vector-only match below the embedder's `min_similarity` is dropped, so a query about nothing in the index returns nothing. For `OfflineEmbedder` this is 0.2, set from the bundled retrieval set (made-up words score up to 0.06, unrelated real topics up to 0.18, relevant semantic matches above 0.5). The OpenAI embedder keeps the general floor of 0.05; it has not been calibrated against real mail.
+- **Embedders:** `OfflineEmbedder` (`offline-ngram-v1`, 384-d) is the default for zero-cost local indexing, `--demo`, and CI. Set `embedder = "openai"` under `[search]` in `config.toml` to opt into `OpenAIEmbedder` (`text-embedding-3-small`, 512-d), which uses the blocking client from `classify.make_sync_openai_client`. Its token use is printed after the run.
+- **Scaling & retention:** cosine similarity is a bounded linear scan in Python (`MAX_VECTOR_SCAN_DOCS = 20_000`, newest first). On a laptop-class machine, 10,000 entries index in about 4 seconds the first time and well under a second after that, and a hybrid search takes about 0.2 seconds. `store.prune()` removes expired rows from all three tables alongside `metadata`.
 
 ## Local Agent Workbench (`newsletter-agent ui`)
 
 `report` and `brief` remain static HTML with zero open ports. `newsletter-agent ui [--demo]` starts an opt-in local Starlette + Uvicorn server bound strictly to `127.0.0.1` serving the pre-built React + TypeScript bundle from `src/newsletter_agent/ui_dist/` (source in `web/`).
 
-- **Localhost hardening:** `LocalSecurityMiddleware` enforces a loopback `Host` allow-list (`421` on DNS rebinding), blocks cross-origin `POST`s (`403`) and non-JSON `POST`s (`415`), enforces a 64 KB JSON body limit (`413`), and sends `Content-Security-Policy` (`script-src 'self'`, `frame-ancestors 'none'`, `object-src 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`. Static serving resolves paths and refuses symlink or `..` traversal outside `ui_dist/`.
+- **Localhost hardening:** `LocalSecurityMiddleware` enforces a loopback `Host` allow-list (`421` on DNS rebinding), refuses any `/api` request from another site's page (`403`, by `Origin` or `Sec-Fetch-Site`) and non-JSON `POST`s (`415`), enforces a 64 KB JSON body limit (`413`), and sends `Content-Security-Policy` (`script-src 'self'`, `frame-ancestors 'none'`, `object-src 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`. Static serving resolves paths and refuses symlink or `..` traversal outside `ui_dist/`.
 - **Streaming & inline approvals:** `POST /api/chat/stream` streams Server-Sent Events (`session`, `tool_call`, `approval_required`, `approval_resolved`, `tool_result`, `token`, `done`, `error`). Paid Gmail summarization (`summarize_newsletters`) registers an `asyncio.Future` with a 128-bit approval ID before yielding `approval_required`, requires a strict JSON boolean via `POST /api/chat/approve`, cancels and cleans up on client disconnect, and rolls back incomplete turns so session history never contains orphaned `function_call` items.
+- **Fresh data, no held connection:** `LiveWorkbench` re-reads the latest report and briefing when the file changes (one file check per request) and keeps the last good copy if a file is damaged. Neither workbench keeps a database connection open; search runs in a worker thread on a read-only connection, so a slow scan never stalls a streaming answer and a `GET` can never write. The browser is opened once the server is listening.
+- **One agent:** the workbench and the terminal `chat` run the same `stream_agent_turn` loop and the same `TOOL_TABLE`. A tool that fails gives the model the error's type only.
 
 ### The hard set
 

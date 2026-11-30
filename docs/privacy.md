@@ -20,7 +20,7 @@ Nothing is sent until you approve: interactively, with `--yes`, or once with `ne
 
 - **Briefings** send up to 6,000 characters (links removed) of each new message already classified as an editorial newsletter. That text is sent **twice**: once to write the bullets, and once more, beside those bullets, so a fact-checking pass can remove any the text does not support. A third pass that picks the top stories receives the bullets only, never the email text. Set `fact_check = false` or `top_stories = false` under `[briefing]` in `config.toml` to turn either pass off.
 - **Chat & Agent Workbench (`chat`, `ui`):** send your questions plus totals, publication lists, and search hits from your saved local data. Summaries of specific issues read Gmail and call OpenAI only after you confirm (in the terminal for `chat`, or inline in the UI for `ui`).
-- **Search embeddings:** `inventory`, `brief`, `search`, and `ui` compute search embeddings locally with `OfflineEmbedder` by default — nothing extra is sent to OpenAI for indexing or search. Set `embedder = "openai"` under `[search]` in `config.toml` to opt into `text-embedding-3-small` during approved live runs (only subscription subjects and fact-checked bullets are embedded, never raw email bodies).
+- **Search embeddings:** `inventory`, `brief`, `search`, and `ui` compute search embeddings locally with `OfflineEmbedder` by default — nothing extra is sent to OpenAI for indexing or search. Set `embedder = "openai"` under `[search]` in `config.toml` to opt into `text-embedding-3-small`: approved live runs then send subscription subjects and fact-checked bullets (never raw email bodies) to OpenAI to be embedded, each entry once, and `search`, `chat` and `ui` send the text of your search query. Preflights, demos and unapproved runs never call it.
 - **Retention:** all requests use `store=False`, which asks OpenAI not to store the responses. OpenAI's own data policies still apply.
 - **Prompt injection:** every prompt labels email text as untrusted data, and the bullets one pass hands to the next are labelled the same way. The classifier, summarizer, fact-checker and editor have no tools. The fact-checker can only remove a bullet, never rewrite one.
 
@@ -41,7 +41,7 @@ Everything is in `~/.newsletter-agent/`, or the folder set by `NEWSLETTER_AGENT_
 
 The daily schedule itself is one small file outside this folder: a LaunchAgent in `~/Library/LaunchAgents/` on macOS, or a service and timer in `~/.config/systemd/user/` on Linux. `newsletter-agent unschedule` removes it.
 
-Static HTML reports (`report`, `brief`) open no ports. The interactive React workbench (`newsletter-agent ui`) is opt-in, binds only to `127.0.0.1`, rejects non-loopback `Host` headers (DNS rebinding) and cross-origin or non-JSON `POST`s, and serves its bundle under a strict Content-Security-Policy with no third-party network loads.
+Static HTML reports (`report`, `brief`) open no ports. The interactive React workbench (`newsletter-agent ui`) is opt-in, binds only to `127.0.0.1`, rejects non-loopback `Host` headers (DNS rebinding), any API request from another site's page, and non-JSON `POST`s, and serves its bundle under a strict Content-Security-Policy with no third-party network loads.
 
 **Email bodies are never written to disk.** They exist in memory only while a batch is being processed.
 

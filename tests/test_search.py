@@ -9,21 +9,28 @@ import httpx
 import openai
 import pytest
 
-from newsletter_agent import cli
+from newsletter_agent import cli, config, search
 from newsletter_agent.search import (
     DAY_MS,
     EMBEDDING_DIMS,
     EMBEDDING_MODEL,
+    OFFLINE_EMBEDDING_MODEL,
     HybridSearchIndex,
     OfflineEmbedder,
     OpenAIEmbedder,
     SearchDocument,
+    SearchService,
     cosine_similarity,
+    ensure_index_built,
     extract_briefing_documents,
     extract_inventory_documents,
     pack_vector,
+    resolve_embedder,
+    resolve_query_embedder,
     sanitize_fts_query,
     unpack_vector,
+    update_index,
+    update_index_safely,
 )
 from newsletter_agent.store import DATABASE_NAME, InventoryStore
 
@@ -206,110 +213,6 @@ def test_openai_embedder_batches_and_normalizes_over_real_sdk():
     assert requests[0]["model"] == EMBEDDING_MODEL and requests[0]["dimensions"] == EMBEDDING_DIMS
 
 
-def test_multiple_embedding_models_coexist_without_overwriting(tmp_path):
-    class SecondModelEmbedder:
-        model_name = "alt-embed-v1"
-        dimensions = 4
-
-        def embed(self, texts: list[str]) -> list[list[float]]:
-            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
-
-    store = InventoryStore(tmp_path / "inventory")
-    try:
-        index = HybridSearchIndex(store)
-        docs = sample_docs()
-        offline = OfflineEmbedder()
-        alt = SecondModelEmbedder()
-
-        index.upsert_documents(docs, embedder=offline)
-        assert index.ensure_embeddings(alt) == len(docs)
-        # Re-checking either model must find 0 missing embeddings (no overwrite/thrashing)
-        assert index.ensure_embeddings(offline) == 0
-        assert index.ensure_embeddings(alt) == 0
-        assert index.stored_embedding_models() == {
-            offline.model_name: len(docs),
-            alt.model_name: len(docs),
-        }
-    finally:
-        store.close()
-
-
-def test_schema_v1_migrates_cleanly_to_v3_without_losing_data(tmp_path):
-    directory = tmp_path / "inventory"
-    directory.mkdir()
-    db_path = directory / DATABASE_NAME
-    conn = sqlite3.connect(db_path)
-    conn.executescript("""
-        CREATE TABLE metadata (id TEXT PRIMARY KEY, internal_date INTEGER NOT NULL, record TEXT NOT NULL);
-        CREATE TABLE classifications (key TEXT PRIMARY KEY, message_id TEXT NOT NULL, result TEXT NOT NULL);
-        CREATE TABLE kv (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-        PRAGMA user_version = 1;
-    """)
-    conn.execute("INSERT INTO metadata VALUES ('m1', 1000, '{\"id\": \"m1\", \"internal_date\": 1000}')")
-    conn.commit()
-    conn.close()
-
-    store = InventoryStore(directory)
-    try:
-        assert "m1" in store.metadata
-        assert store.connection.execute("PRAGMA user_version").fetchone()[0] == 3
-        index = HybridSearchIndex(store)
-        assert index.upsert_documents(sample_docs()[:1], embedder=OfflineEmbedder()) == 1
-        assert index.count_documents() == 1
-    finally:
-        store.close()
-
-
-def test_schema_v2_migrates_embeddings_pk_to_v3_preserving_vectors(tmp_path):
-    directory = tmp_path / "inventory"
-    directory.mkdir()
-    db_path = directory / DATABASE_NAME
-    conn = sqlite3.connect(db_path)
-    conn.executescript("""
-        CREATE TABLE metadata (id TEXT PRIMARY KEY, internal_date INTEGER NOT NULL, record TEXT NOT NULL);
-        CREATE TABLE classifications (key TEXT PRIMARY KEY, message_id TEXT NOT NULL, result TEXT NOT NULL);
-        CREATE TABLE kv (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE search_docs (
-            doc_id TEXT PRIMARY KEY, doc_type TEXT NOT NULL, message_id TEXT NOT NULL,
-            publication TEXT NOT NULL, subject TEXT NOT NULL, text TEXT NOT NULL,
-            received TEXT NOT NULL, internal_date INTEGER NOT NULL, briefing_date TEXT NOT NULL
-        );
-        CREATE VIRTUAL TABLE search_fts USING fts5(doc_id UNINDEXED, publication, subject, text);
-        CREATE TABLE search_embeddings (
-            doc_id TEXT PRIMARY KEY, model TEXT NOT NULL, dims INTEGER NOT NULL, vector BLOB NOT NULL
-        );
-        PRAGMA user_version = 2;
-    """)
-    vec = pack_vector([1.0, 0.0, 0.0, 0.0])
-    conn.execute(
-        "INSERT INTO search_docs VALUES ('d1', 'briefing_bullet', 'm1', 'Pub', 'Subj', 'Text', '2026-06-01', 1000, '')"
-    )
-    conn.execute("INSERT INTO search_embeddings VALUES ('d1', 'offline-ngram-v1', 4, ?)", (vec,))
-    conn.commit()
-    conn.close()
-
-    store = InventoryStore(directory)
-    try:
-        assert store.connection.execute("PRAGMA user_version").fetchone()[0] == 3
-        pk_cols = {
-            row[1]
-            for row in store.connection.execute("PRAGMA table_info(search_embeddings)")
-            if row[5] > 0
-        }
-        assert pk_cols == {"doc_id", "model"}
-        # Existing v2 row preserved, and a second model can now be inserted for the same doc_id
-        store.connection.execute(
-            "INSERT INTO search_embeddings VALUES ('d1', 'text-embedding-3-small', 4, ?)", (vec,)
-        )
-        store.connection.commit()
-        assert HybridSearchIndex(store).stored_embedding_models() == {
-            "offline-ngram-v1": 1,
-            "text-embedding-3-small": 1,
-        }
-    finally:
-        store.close()
-
-
 def test_store_prune_removes_expired_search_documents(tmp_path):
     store = InventoryStore(tmp_path / "inventory")
     try:
@@ -369,12 +272,13 @@ def test_extractors_only_index_privacy_safe_fields():
             {
                 "headline": "Big open-source release",
                 "publications": ["Byte Garden"],
-                "bullets": [{"source_message_id": "m1", "text": "Fact-checked summary bullet."}],
+                "bullets": [{"bullet_id": "b1", "message_id": "m1", "text": "Fact-checked summary bullet."}],
             }
         ],
     }
     b_docs = extract_briefing_documents(briefing)
     assert {d.doc_type for d in b_docs} == {"briefing_bullet", "top_story"}
+    assert next(d for d in b_docs if d.doc_type == "top_story").message_id == "m1"
 
 
 def test_demo_pipeline_never_writes_raw_email_body_to_search_index_or_db(tmp_path):
@@ -424,6 +328,14 @@ def test_demo_pipeline_never_writes_raw_email_body_to_search_index_or_db(tmp_pat
             store.close()
 
     asyncio.run(run())
+    store = InventoryStore(inv_dir)
+    try:
+        # Top stories built by the real briefing team keep the IDs of the issues they came from.
+        story_sources = [row[0] for row in store.connection.execute(
+            "SELECT message_id FROM search_docs WHERE doc_type = 'top_story'")]
+        assert story_sources and all(story_sources)
+    finally:
+        store.close()
     for suffix in ("", "-wal"):
         db_file = inv_dir / f"{DATABASE_NAME}{suffix}"
         if db_file.exists():
@@ -448,56 +360,478 @@ def test_cli_search_command_json_and_empty_index(tmp_path, capsys):
     assert payload["results"][0]["doc_id"] == "bullet:m1:0"
 
     assert cli.main(["search", "river otters", "--days", "0"]) == 1
-    assert "--days must be at least 1" in capsys.readouterr().err
+    assert "--days must be between 1 and 3650" in capsys.readouterr().err
+    assert cli.main(["search", "river otters", "--days", "99999999999999"]) == 1
+    assert "--days must be between 1 and 3650" in capsys.readouterr().err
+    assert cli.main(["search"]) == 1
+    assert "--reindex" in capsys.readouterr().err
 
 
-def test_opt_in_search_embedder_config_and_resolvers(tmp_path):
-    from newsletter_agent import config
-    from newsletter_agent.search import resolve_embedder, resolve_query_embedder
-
-    # Default is strictly offline
-    settings = config.load_config()
-    assert settings["search"]["embedder"] == "offline"
-    assert isinstance(resolve_embedder(allow_remote=True, client_factory=lambda: object()), OfflineEmbedder)
-
-    # Opt-in to openai persists across save/load, but still never runs when allow_remote=False
-    settings["search"]["embedder"] = "openai"
-    config.save_config(settings)
-    assert config.load_config()["search"]["embedder"] == "openai"
-    assert isinstance(resolve_embedder(allow_remote=False, client_factory=lambda: object()), OfflineEmbedder)
-
-    resolved = resolve_embedder(allow_remote=True, client_factory=lambda: object())
-    assert isinstance(resolved, OpenAIEmbedder)
-    assert resolved.model_name == EMBEDDING_MODEL
-
-    # Query embedder stays offline until OpenAI vectors are actually present in the index
-    store = InventoryStore(tmp_path / "inventory")
-    try:
-        index = HybridSearchIndex(store)
-        index.upsert_documents(sample_docs()[:1], embedder=OfflineEmbedder())
-        assert isinstance(resolve_query_embedder(index, client_factory=lambda: object()), OfflineEmbedder)
-
-        vec = pack_vector([1.0, 0.0, 0.0, 0.0])
-        store.connection.execute(
-            "INSERT INTO search_embeddings VALUES ('bullet:m1:0', ?, 4, ?)", (EMBEDDING_MODEL, vec),
-        )
-        store.connection.commit()
-        assert isinstance(resolve_query_embedder(index, client_factory=lambda: object()), OpenAIEmbedder)
-
-        # Verify model index exists on search_embeddings
-        indexes = {
-            row[0]
-            for row in store.connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'search_embeddings'"
-            )
-        }
-        assert "search_embeddings_by_model" in indexes
-    finally:
-        store.close()
-
-    # Invalid embedder value is rejected on load
+def test_an_unknown_embedder_setting_is_rejected():
+    assert config.load_config()["search"]["embedder"] == "offline"
+    config.app_home().mkdir(parents=True, exist_ok=True)
     (config.app_home() / "config.toml").write_text('[search]\nembedder = "bogus"\n', encoding="utf-8")
     with pytest.raises(ValueError, match="search.embedder"):
         config.load_config()
 
 
+
+
+# --- The index as a rebuildable cache ---------------------------------------------
+
+class CountingEmbedder(OfflineEmbedder):
+    def __init__(self):
+        super().__init__()
+        self.embedded: list[str] = []
+
+    def embed(self, texts):
+        self.embedded += texts
+        return super().embed(texts)
+
+
+class FakeRemoteEmbedder:
+    """Stands in for the OpenAI model: its own name, tiny vectors, a token count."""
+
+    model_name = EMBEDDING_MODEL
+    dimensions = 4
+
+    def __init__(self):
+        self.usage = {"calls": 0, "total_tokens": 0}
+
+    def embed(self, texts):
+        self.usage["calls"] += 1
+        self.usage["total_tokens"] += 10 * len(texts)
+        return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+
+def write_statements(connection):
+    seen: list[str] = []
+    connection.set_trace_callback(
+        lambda sql: seen.append(sql) if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) else None)
+    return seen
+
+
+def briefing_with(bullets_by_message: dict[str, list[str]], stories: list[str], day: str = "2026-06-01") -> dict:
+    return {
+        "generated_at": f"{day}T08:00:00+00:00", "window_end_ms": NOW_MS,
+        "sections": [{"publication": "Byte Garden", "issues": [
+            {"message_id": message_id, "subject": f"Issue {message_id}", "received": day,
+             "internal_date": NOW_MS, "bullets": bullets}
+            for message_id, bullets in bullets_by_message.items()]}],
+        "top_stories": [{"headline": headline, "publications": ["Byte Garden"],
+                         "bullets": [{"bullet_id": "b1", "message_id": "m1", "text": "Detail."}]}
+                        for headline in stories],
+    }
+
+
+def test_unchanged_entries_are_skipped_and_changed_ones_are_replaced_by_row(tmp_path):
+    store = InventoryStore(tmp_path / "inventory")
+    try:
+        index = HybridSearchIndex(store)
+        embedder = CountingEmbedder()
+        docs = sample_docs()
+        assert index.upsert_documents(docs, embedder=embedder) == 3
+        assert len(embedder.embedded) == 3
+
+        # Nothing changed: no row is written and nothing is embedded again.
+        writes = write_statements(store.connection)
+        assert index.upsert_documents(docs, embedder=embedder) == 0
+        assert writes == [] and len(embedder.embedded) == 3
+
+        # One entry changed: only that row is rewritten, found by row number (no scan of the text table).
+        changed = SearchDocument(**{**docs[0].__dict__, "text": "Beavers were counted instead this year."})
+        assert index.upsert_documents([changed, *docs[1:]], embedder=embedder) == 1
+        store.connection.set_trace_callback(None)
+        assert len(embedder.embedded) == 4
+        fts_deletes = [sql for sql in writes if sql.startswith("DELETE FROM search_fts")]
+        assert len(fts_deletes) == 1 and fts_deletes[0].startswith("DELETE FROM search_fts WHERE rowid = ")
+        assert index.count_documents() == 3
+        assert store.connection.execute("SELECT COUNT(*) FROM search_fts").fetchone()[0] == 3
+        assert store.connection.execute("SELECT COUNT(*) FROM search_embeddings").fetchone()[0] == 3
+        assert index.search("beavers", mode="lexical", now_ms=NOW_MS)[0].doc_id == "bullet:m1:0"
+        assert index.search("volunteers cleanup", mode="lexical", now_ms=NOW_MS) == []
+    finally:
+        store.close()
+
+
+def test_a_rerun_briefing_replaces_its_old_bullets_and_stories(tmp_path):
+    store = InventoryStore(tmp_path / "inventory")
+    try:
+        index = HybridSearchIndex(store)
+        index.index_briefing(briefing_with({"m1": ["First.", "Second.", "Third."], "m2": ["Other."]},
+                                           ["Story one", "Story two"]), embedder=OfflineEmbedder())
+        yesterday = briefing_with({"m9": ["Older bullet."]}, ["Older story"], day="2026-05-31")
+        index.index_briefing(yesterday, embedder=OfflineEmbedder())
+        assert index.count_documents() == 8
+
+        update = index.index_briefing(briefing_with({"m1": ["First."]}, ["Story one"]), embedder=OfflineEmbedder())
+        assert update.removed == 3 and update.written == 0
+        ids = {row[0] for row in store.connection.execute("SELECT doc_id FROM search_docs")}
+        # m1 lost two bullets and the day lost a story; m2 (not in this run) and yesterday are untouched.
+        assert ids == {"bullet:m1:0", "bullet:m2:0", "story:2026-06-01:0", "bullet:m9:0", "story:2026-05-31:0"}
+        assert store.connection.execute("SELECT COUNT(*) FROM search_fts").fetchone()[0] == 5
+        assert store.connection.execute("SELECT COUNT(*) FROM search_embeddings").fetchone()[0] == 5
+    finally:
+        store.close()
+
+
+def test_searching_never_writes_to_the_database(tmp_path):
+    store = InventoryStore(tmp_path / "inventory")
+    try:
+        index = HybridSearchIndex(store)
+        index.upsert_documents(sample_docs())  # Indexed for keywords, no vectors yet.
+        before = store.connection.total_changes
+        assert index.search("river otters", mode="hybrid", now_ms=NOW_MS)[0].doc_id == "bullet:m1:0"
+        assert index.search("monetary policy", mode="vector", now_ms=NOW_MS) == []
+        assert store.connection.total_changes == before
+        assert store.connection.execute("SELECT COUNT(*) FROM search_embeddings").fetchone()[0] == 0
+
+        service = SearchService(store.database_path)
+        assert service.count_documents() == 3
+        assert service.search("river otters", now_ms=NOW_MS)[0].doc_id == "bullet:m1:0"
+        connection = service._open()
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                connection.execute("DELETE FROM search_docs")
+        finally:
+            connection.close()
+    finally:
+        store.close()
+    assert SearchService(tmp_path / "missing" / DATABASE_NAME).count_documents() == 0
+
+
+def test_the_index_holds_one_embedding_model_and_never_mixes_two(tmp_path):
+    store = InventoryStore(tmp_path / "inventory")
+    try:
+        index = HybridSearchIndex(store)
+        docs = sample_docs()
+        index.upsert_documents(docs[:2], embedder=OfflineEmbedder())
+        assert index.stored_embedding_models() == {OFFLINE_EMBEDDING_MODEL: 2}
+
+        # Switching model drops the old vectors and embeds every entry with the new one.
+        remote = FakeRemoteEmbedder()
+        index.upsert_documents(docs, embedder=remote)
+        assert index.stored_embedding_models() == {EMBEDDING_MODEL: 3}
+        assert remote.usage["total_tokens"] == 30
+        assert len(index.search("anything at all", mode="vector", embedder=remote, now_ms=NOW_MS)) == 3
+
+        # A query embedded with a different model is not compared with these vectors.
+        assert index.search("river otters", mode="vector", embedder=OfflineEmbedder(), now_ms=NOW_MS) == []
+        keyword_only = index.search("river otters", mode="hybrid", embedder=OfflineEmbedder(), now_ms=NOW_MS)
+        assert keyword_only[0].doc_id == "bullet:m1:0" and keyword_only[0].vector_rank is None
+    finally:
+        store.close()
+
+
+def test_accented_and_non_latin_text_is_searchable(tmp_path):
+    assert sanitize_fts_query("café résumé") == '"café" OR "résumé"'
+    assert sanitize_fts_query("東京の天気") == '"東京の天気"'
+    store = InventoryStore(tmp_path / "inventory")
+    try:
+        index = HybridSearchIndex(store)
+        docs = [
+            SearchDocument("bullet:u1:0", "briefing_bullet", "u1", "Le Monde du Café", "Café culture in Zürich",
+                           "Zürich cafés are serving more filter coffee.", "2026-06-01", NOW_MS),
+            SearchDocument("bullet:u2:0", "briefing_bullet", "u2", "Tokyo Weekly", "東京の天気",
+                           "今週 東京 は 晴れ です", "2026-06-01", NOW_MS),
+        ]
+        index.upsert_documents(docs, embedder=OfflineEmbedder())
+        for query in ("café", "cafe", "Zürich", "zurich"):
+            assert index.search(query, mode="lexical", now_ms=NOW_MS)[0].doc_id == "bullet:u1:0", query
+        assert index.search("東京", mode="lexical", now_ms=NOW_MS)[0].doc_id == "bullet:u2:0"
+        assert index.search("東京の天気", mode="hybrid", now_ms=NOW_MS)[0].doc_id == "bullet:u2:0"
+        # The offline embedder folds accents too, so the vector half agrees with the keyword half.
+        accented, plain = OfflineEmbedder().embed(["Café Zürich", "cafe zurich"])
+        assert math.isclose(cosine_similarity(accented, plain), 1.0, rel_tol=1e-6)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("query", ["zzqx vvkpw", "blorptastic fizzwhomp", "medieval castle architecture"])
+def test_a_query_about_nothing_in_the_index_returns_nothing(tmp_path, query):
+    store = InventoryStore(tmp_path / "inventory")
+    try:
+        index = HybridSearchIndex(store)
+        index.upsert_documents(sample_docs(), embedder=OfflineEmbedder())
+        assert index.search(query, mode="hybrid", now_ms=NOW_MS) == []
+        assert index.search("central bank monetary policy cpi", mode="hybrid", now_ms=NOW_MS)[0].doc_id == "bullet:m2:0"
+    finally:
+        store.close()
+
+
+def test_filters_reject_out_of_range_days_and_treat_wildcards_as_text(tmp_path):
+    store = InventoryStore(tmp_path / "inventory")
+    try:
+        index = HybridSearchIndex(store)
+        index.upsert_documents(sample_docs(), embedder=OfflineEmbedder())
+        for days in (0, -3, 3651, 10**13):
+            with pytest.raises(ValueError, match="between 1 and 3650"):
+                index.search("otters", days=days, now_ms=NOW_MS)
+        assert index.search("otters rates editor", publication="%", mode="lexical", now_ms=NOW_MS) == []
+        assert index.search("otters rates editor", publication="_", mode="lexical", now_ms=NOW_MS) == []
+        assert len(index.search("otters rates editor", publication="field notes", mode="lexical", now_ms=NOW_MS)) == 1
+    finally:
+        store.close()
+
+
+# --- Embedder choice ------------------------------------------------------------------
+
+def choose_openai_embedder():
+    settings = config.load_config()
+    settings["search"]["embedder"] = "openai"
+    config.save_config(settings)
+
+
+def test_the_openai_embedder_is_given_the_blocking_client(monkeypatch):
+    """The async client would hand embed() a coroutine: every index update and search then failed."""
+    assert isinstance(resolve_embedder(allow_remote=True), OfflineEmbedder)  # Default: offline, no key needed.
+    choose_openai_embedder()
+    assert isinstance(resolve_embedder(allow_remote=True), OfflineEmbedder)  # Chosen, but there is no key.
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    assert resolve_embedder(allow_remote=False) is None  # May not call OpenAI now: leave vectors alone.
+    embedder = resolve_embedder(allow_remote=True)
+    assert isinstance(embedder, OpenAIEmbedder) and embedder.model_name == EMBEDDING_MODEL
+    assert isinstance(embedder._client, openai.OpenAI) and not isinstance(embedder._client, openai.AsyncOpenAI)
+
+    def fake_api(request):
+        count = len(json.loads(request.content)["input"])
+        return httpx.Response(200, json={
+            "object": "list", "model": EMBEDDING_MODEL, "usage": {"prompt_tokens": 3, "total_tokens": 3},
+            "data": [{"object": "embedding", "index": i, "embedding": [1.0] + [0.0] * (EMBEDDING_DIMS - 1)}
+                     for i in range(count)]})
+
+    embedder._client = embedder._client.with_options(http_client=httpx.Client(transport=httpx.MockTransport(fake_api)))
+    assert len(embedder.embed(["hello"])[0]) == EMBEDDING_DIMS
+
+
+def test_query_embedder_follows_the_index_and_falls_back_to_keywords(tmp_path, monkeypatch):
+    store = InventoryStore(tmp_path / "inventory")
+    try:
+        index = HybridSearchIndex(store)
+        index.upsert_documents(sample_docs(), embedder=OfflineEmbedder())
+        assert isinstance(resolve_query_embedder(index), OfflineEmbedder)
+
+        index.embed_missing(FakeRemoteEmbedder())
+        service = SearchService(store.database_path, client_factory=lambda: object())
+        # The index holds OpenAI vectors, but OpenAI is not the chosen embedder: keywords only.
+        assert resolve_query_embedder(index, client_factory=lambda: object()) is None
+        hits = service.search("river otters", now_ms=NOW_MS)
+        assert hits[0].doc_id == "bullet:m1:0" and hits[0].vector_rank is None
+        assert service.search("river otters", mode="vector", now_ms=NOW_MS) == []
+
+        choose_openai_embedder()
+        assert resolve_query_embedder(index, allow_remote=False, client_factory=lambda: object()) is None
+        assert isinstance(resolve_query_embedder(index, client_factory=lambda: object()), OpenAIEmbedder)
+    finally:
+        store.close()
+
+
+def test_entries_indexed_while_openai_is_off_limits_are_embedded_by_the_next_allowed_run(tmp_path, monkeypatch):
+    choose_openai_embedder()
+    remote = FakeRemoteEmbedder()
+    monkeypatch.setattr(search, "OpenAIEmbedder", lambda client: remote)
+    report = {"publications_observed": [], "publications_provisional": [], "messages": [
+        {"message_id": f"m{i}", "group_key": "list:a", "classification": "editorial_newsletter",
+         "publication_name": "Byte Garden", "subject": f"Issue {i}", "received": "2026-06-01",
+         "internal_date": NOW_MS} for i in range(3)]}
+    store = InventoryStore(tmp_path / "inventory")
+    try:
+        # A preflight or demo run: entries become keyword-searchable, no OpenAI call is made.
+        first = update_index(store, report=report, allow_remote=False, client_factory=lambda: object())
+        assert (first.written, first.embedded, remote.usage["calls"]) == (3, 0, 0)
+        assert HybridSearchIndex(store).search("issue", mode="lexical", now_ms=NOW_MS)
+
+        second = update_index(store, report=report, allow_remote=True, client_factory=lambda: object())
+        assert (second.written, second.embedded, second.embedding_tokens) == (0, 3, 30)
+        third = update_index(store, report=report, allow_remote=True, client_factory=lambda: object())
+        assert (third.written, third.embedded) == (0, 0) and remote.usage["calls"] == 1  # Nothing new to buy.
+    finally:
+        store.close()
+
+
+# --- A failing index never fails a run ---------------------------------------------
+
+class BrokenEmbedder:
+    model_name = "broken"
+    dimensions = 4
+
+    def embed(self, texts):
+        raise RuntimeError("Subject: private text that must not be printed")
+
+
+def run_demo_inventory_and_briefing(inventory_dir, briefings_dir, moment, *, quiet, remember=False):
+    import asyncio
+
+    from newsletter_agent.briefing import run_briefing
+    from newsletter_agent.demo import OfflineModel, build_demo_mailbox, demo_gmail_client
+    from newsletter_agent.inventory import run_inventory
+    from newsletter_agent.scan import InventoryOptions
+
+    async def run():
+        mailbox, model = build_demo_mailbox(moment), OfflineModel()
+        store = InventoryStore(inventory_dir)
+        briefing_store = InventoryStore(inventory_dir, checkpoint_name="briefing_checkpoint.json")
+        try:
+            async with demo_gmail_client(mailbox) as gmail:
+                report = await run_inventory(gmail, InventoryOptions(days=90, approved=True, quiet=quiet), store,
+                                             openai_factory=lambda: model, now=moment, demo=True)
+                briefing = await run_briefing(gmail, briefing_store, dict(config.DEFAULT_CONFIG["briefing"]),
+                                              briefings_dir, openai_factory=lambda: model, approved=True,
+                                              now=moment, demo=True, remember=remember)
+            return report, briefing
+        finally:
+            briefing_store.close()
+            store.close()
+
+    return asyncio.run(run())
+
+
+def test_a_failing_search_index_never_loses_the_report_or_the_briefing(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(search, "resolve_embedder", lambda **kwargs: BrokenEmbedder())
+    moment = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    inventory_dir, briefings_dir = tmp_path / "inventory", tmp_path / "briefings"
+    briefings_dir.mkdir()
+
+    report, briefing = run_demo_inventory_and_briefing(inventory_dir, briefings_dir, moment, quiet=False,
+                                                       remember=True)
+    assert report["run"]["status"] == "complete" and briefing["counts"]["summarized"] > 0
+    saved = sorted(path.suffix for path in (inventory_dir / "reports").glob("inventory-*"))
+    assert saved == [".html", ".json", ".md"]
+    assert (briefings_dir / "2026-06-01.json").exists()
+    # The briefing still counts as done, so the next one does not repeat this window.
+    assert json.loads((briefings_dir / "briefing_state.json").read_text())["last_success_end_ms"] > 0
+
+    errors = capsys.readouterr().err
+    assert "Search index not updated (RuntimeError)" in errors and "--reindex" in errors
+    assert "private text" not in errors
+
+    # The entries themselves were saved before the failure, so keyword search still works.
+    store = InventoryStore(inventory_dir)
+    try:
+        assert update_index_safely(store, report=report) is None
+        assert HybridSearchIndex(store).search("river otters", mode="lexical", now_ms=NOW_MS)
+    finally:
+        store.close()
+
+
+# --- Upgrades and rebuilding from saved files -----------------------------------------
+
+V3_SCHEMA = """
+    CREATE TABLE metadata (id TEXT PRIMARY KEY, internal_date INTEGER NOT NULL, record TEXT NOT NULL);
+    CREATE TABLE classifications (key TEXT PRIMARY KEY, message_id TEXT NOT NULL, result TEXT NOT NULL);
+    CREATE TABLE kv (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE search_docs (
+        doc_id TEXT PRIMARY KEY, doc_type TEXT NOT NULL, message_id TEXT NOT NULL,
+        publication TEXT NOT NULL, subject TEXT NOT NULL, text TEXT NOT NULL,
+        received TEXT NOT NULL, internal_date INTEGER NOT NULL, briefing_date TEXT NOT NULL
+    );
+    CREATE VIRTUAL TABLE search_fts USING fts5(doc_id UNINDEXED, publication, subject, text);
+    CREATE TABLE search_embeddings (
+        doc_id TEXT NOT NULL, model TEXT NOT NULL, dims INTEGER NOT NULL, vector BLOB NOT NULL,
+        PRIMARY KEY (doc_id, model)
+    );
+    PRAGMA user_version = 3;
+"""
+
+
+def test_upgrading_keeps_the_caches_and_rebuilds_the_search_index_from_saved_files(capsys):
+    moment = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    run_demo_inventory_and_briefing(config.inventory_dir(), config.briefings_dir(), moment, quiet=False)
+    capsys.readouterr()
+    database = config.inventory_dir() / DATABASE_NAME
+    store = InventoryStore()
+    expected = HybridSearchIndex(store).count_documents()
+    cached_messages = len(store.metadata)
+    store.close()
+    assert expected > 100 and cached_messages > 100
+
+    # Put the database back into the previous version's layout, with one old-style search row.
+    conn = sqlite3.connect(database)
+    for table in ("search_fts", "search_embeddings", "search_docs"):
+        conn.execute(f"DROP TABLE {table}")
+    conn.execute("DELETE FROM kv WHERE name LIKE 'search_%'")
+    conn.executescript(V3_SCHEMA.split("CREATE TABLE kv (name TEXT PRIMARY KEY, value TEXT NOT NULL);")[1])
+    conn.execute("INSERT INTO search_docs VALUES ('old', 'briefing_bullet', 'm', 'P', 'S', 'gone', '', 1, '')")
+    conn.commit()
+    conn.close()
+
+    store = InventoryStore()
+    try:
+        assert store.connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert len(store.metadata) == cached_messages  # Caches that cost Gmail reads and model calls are kept.
+        index = HybridSearchIndex(store)
+        assert index.count_documents() == 0  # The old search rows are dropped, not converted...
+        ensure_index_built(store)
+        assert index.count_documents() == expected  # ...and come back from the saved report and briefing.
+        assert ensure_index_built(store).written == 0
+    finally:
+        store.close()
+
+    # `search --reindex` does the same on demand, and the next search finds vectors again.
+    assert cli.main(["search", "--reindex"]) == 0
+    assert f"Search index rebuilt: {expected} entries" in capsys.readouterr().out
+    assert cli.main(["search", "central bank monetary policy cpi", "--json"]) == 0
+    results = json.loads(capsys.readouterr().out)["results"]
+    assert results and results[0]["publication"] == "The Quiet Ledger" and results[0]["vector_score"]
+
+
+def test_a_store_outside_the_normal_folder_never_pulls_in_your_saved_files(tmp_path, capsys):
+    moment = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    run_demo_inventory_and_briefing(config.inventory_dir(), config.briefings_dir(), moment, quiet=False)
+    capsys.readouterr()
+    store = InventoryStore(tmp_path / "elsewhere")  # A demo or test folder.
+    try:
+        ensure_index_built(store)
+        assert HybridSearchIndex(store).count_documents() == 0
+    finally:
+        store.close()
+
+
+def test_schema_v1_migrates_cleanly_without_losing_data(tmp_path):
+    directory = tmp_path / "inventory"
+    directory.mkdir()
+    conn = sqlite3.connect(directory / DATABASE_NAME)
+    conn.executescript("""
+        CREATE TABLE metadata (id TEXT PRIMARY KEY, internal_date INTEGER NOT NULL, record TEXT NOT NULL);
+        CREATE TABLE classifications (key TEXT PRIMARY KEY, message_id TEXT NOT NULL, result TEXT NOT NULL);
+        CREATE TABLE kv (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+        PRAGMA user_version = 1;
+    """)
+    conn.execute("INSERT INTO metadata VALUES ('m1', 1000, '{\"id\": \"m1\", \"internal_date\": 1000}')")
+    conn.commit()
+    conn.close()
+
+    store = InventoryStore(directory)
+    try:
+        assert "m1" in store.metadata
+        assert store.connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        index = HybridSearchIndex(store)
+        assert index.upsert_documents(sample_docs()[:1], embedder=OfflineEmbedder()) == 1
+        assert index.count_documents() == 1
+    finally:
+        store.close()
+
+
+def test_a_demo_store_does_not_create_your_data_folder(tmp_path):
+    store = InventoryStore(tmp_path / "demo-inventory")
+    try:
+        update_index(store, report={"publications_observed": [], "publications_provisional": [], "messages": []})
+    finally:
+        store.close()
+    assert not config.app_home().exists()
+
+
+def test_reindex_reports_an_embedding_failure_without_its_text(monkeypatch, capsys):
+    moment = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    run_demo_inventory_and_briefing(config.inventory_dir(), config.briefings_dir(), moment, quiet=False)
+    monkeypatch.setattr(search, "resolve_embedder", lambda **kwargs: BrokenEmbedder())
+    capsys.readouterr()
+    assert cli.main(["search", "--reindex"]) == 1
+    errors = capsys.readouterr().err
+    assert "embedding failed (RuntimeError)" in errors and "private text" not in errors
+    # A plain search still answers from keywords, with a one-line note.
+    assert cli.main(["search", "river otters", "--mode", "lexical", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["results"][0]["publication"] == "Field Notes Daily"
+    assert "Search index not updated (RuntimeError)" in captured.err
