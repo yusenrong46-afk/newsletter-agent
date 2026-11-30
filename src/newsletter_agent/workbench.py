@@ -26,7 +26,7 @@ from .classify import make_openai_client
 from .demo import OfflineModel, SyntheticGmail, build_demo_mailbox, demo_gmail_client
 from .inventory import run_inventory
 from .scan import InventoryOptions
-from .search import HybridSearchIndex, SearchService, ensure_index_built, resolve_embedder
+from .search import SearchService, prepare_index
 from .store import InventoryStore, latest_briefing_path, latest_report_path, list_briefing_paths
 
 MAX_SESSIONS = 50
@@ -256,10 +256,7 @@ class LiveWorkbench(Workbench):
     async def _start(self) -> None:
         store = InventoryStore()
         try:
-            ensure_index_built(store)
-            # Fill in vectors only when that is free; an index using OpenAI vectors waits for a run.
-            if (embedder := resolve_embedder(allow_remote=False)) is not None:
-                HybridSearchIndex(store).embed_missing(embedder)
+            prepare_index(store)
         finally:
             store.close()
         self.search = SearchService(store.database_path)

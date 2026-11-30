@@ -27,7 +27,7 @@ from . import config
 from .briefing import Budget, select_issues, summarize_issues
 from .classify import ALL_CATEGORIES, SUBSCRIPTION_CATEGORIES, make_openai_client
 from .gmail_client import open_gmail_client
-from .search import SearchService, ensure_index_built
+from .search import SearchService, prepare_index
 from .store import InventoryStore, load_latest_report
 
 MAX_TOOL_ROUNDS = 5
@@ -800,7 +800,7 @@ def run_chat() -> int:
     report = load_latest_report()
     store = InventoryStore()
     try:
-        ensure_index_built(store)
+        prepare_index(store)
         search = SearchService(store.database_path)
     finally:
         store.close()

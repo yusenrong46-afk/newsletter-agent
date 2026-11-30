@@ -835,3 +835,66 @@ def test_reindex_reports_an_embedding_failure_without_its_text(monkeypatch, caps
     captured = capsys.readouterr()
     assert json.loads(captured.out)["results"][0]["publication"] == "Field Notes Daily"
     assert "Search index not updated (RuntimeError)" in captured.err
+
+
+# --- Review findings on the first version of this change ----------------------------
+
+def save_report_file(name: str, subjects: list[str]) -> None:
+    reports = config.inventory_dir() / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    report = {"publications_observed": [], "publications_provisional": [], "messages": [
+        {"message_id": f"{name}-{i}", "group_key": "list:a", "classification": "editorial_newsletter",
+         "publication_name": "Byte Garden", "subject": subject, "received": "2026-06-01",
+         "internal_date": NOW_MS} for i, subject in enumerate(subjects)]}
+    (reports / f"inventory-{name}.json").write_text(json.dumps(report), encoding="utf-8")
+
+
+def test_rebuilding_uses_every_saved_inventory_report_not_only_the_newest(capsys):
+    # A long inventory, then a short one: the live index keeps both, so a rebuild must too.
+    save_report_file("20260601T000000000000Z", ["Old long-window issue", "Another old issue"])
+    save_report_file("20260602T000000000000Z", ["Recent short-window issue"])
+    assert cli.main(["search", "--reindex"]) == 0
+    assert "Search index rebuilt: 3 entries" in capsys.readouterr().out
+    assert cli.main(["search", "old", "--mode", "lexical", "--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)["results"]) == 2
+
+
+def test_search_json_output_stays_valid_json_when_entries_get_embedded(monkeypatch, capsys):
+    choose_openai_embedder()
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(search, "OpenAIEmbedder", lambda client: FakeRemoteEmbedder())
+    monkeypatch.setattr(search, "_openai_embedder", lambda factory: FakeRemoteEmbedder())
+    store = InventoryStore()
+    try:
+        # Indexed while OpenAI was off limits (a preflight): waiting to be embedded.
+        update_index(store, report={"publications_observed": [], "publications_provisional": [], "messages": [
+            {"message_id": "m1", "group_key": "list:a", "classification": "editorial_newsletter",
+             "publication_name": "Byte Garden", "subject": "Issue one", "received": "2026-06-01",
+             "internal_date": NOW_MS}]}, allow_remote=False)
+    finally:
+        store.close()
+    capsys.readouterr()
+    assert cli.main(["search", "issue", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["results"]  # stdout is only the JSON...
+    assert "embedded with OpenAI" in captured.err  # ...and the progress note went to stderr.
+
+
+def test_chat_and_workbench_start_with_offline_vectors_after_an_upgrade(monkeypatch):
+    """After the schema upgrade the rebuilt entries have no vectors; the read-only search never adds them."""
+    moment = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    run_demo_inventory_and_briefing(config.inventory_dir(), config.briefings_dir(), moment, quiet=False)
+    database = config.inventory_dir() / DATABASE_NAME
+    conn = sqlite3.connect(database)
+    conn.execute("DELETE FROM search_embeddings")
+    conn.execute("DELETE FROM kv WHERE name = 'search_embedding_model'")
+    conn.commit()
+    conn.close()
+
+    store = InventoryStore()
+    try:
+        search.prepare_index(store)
+    finally:
+        store.close()
+    hits = SearchService(database).search("central bank monetary policy cpi", now_ms=int(moment.timestamp() * 1000))
+    assert hits and hits[0].publication == "The Quiet Ledger" and hits[0].vector_rank is not None

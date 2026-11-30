@@ -45,7 +45,7 @@ from .store import (
     InventoryStore,
     delete_search_rows,
     list_briefing_paths,
-    load_latest_report,
+    list_report_paths,
 )
 
 EMBEDDING_MODEL = "text-embedding-3-small"
@@ -829,13 +829,20 @@ def _is_default_store(store: InventoryStore) -> bool:
 
 
 def _index_saved_files(index: HybridSearchIndex) -> IndexUpdate:
-    """Index the latest saved report and every saved briefing. Damaged files are skipped."""
+    """Index every saved inventory report (oldest first) and every saved briefing.
+
+    All reports, not only the newest: a long-window inventory followed by a short one leaves
+    subjects in the live index that only the older report still holds. Damaged files are skipped.
+    """
     total = IndexUpdate()
     updates = []
-    with suppress(OSError, json.JSONDecodeError):
-        report = load_latest_report()
-        if report:
-            updates.append(index.index_inventory(report))
+    for path in list_report_paths():
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(report, dict):
+                updates.append(index.index_inventory(report))
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            continue
     for path in list_briefing_paths():
         try:
             briefing = json.loads(path.read_text(encoding="utf-8"))
@@ -860,6 +867,15 @@ def ensure_index_built(store: InventoryStore) -> IndexUpdate:
     index._kv_set(KV_INDEX_BUILT, True)
     store.connection.commit()
     return update
+
+
+def prepare_index(store: InventoryStore) -> None:
+    """Ready the index for read-only searching (chat, the workbench): build it from saved files
+    if this database never was, and give every entry a vector, when that costs nothing. An index
+    that uses OpenAI vectors waits for a run that may call OpenAI."""
+    ensure_index_built(store)
+    if (embedder := resolve_embedder(allow_remote=False)) is not None:
+        HybridSearchIndex(store).embed_missing(embedder)
 
 
 def _embed(index: HybridSearchIndex, embedder: Embedder | None, update: IndexUpdate) -> IndexUpdate:
@@ -900,8 +916,9 @@ def update_index_safely(store: InventoryStore, **kwargs: Any) -> IndexUpdate | N
               "Rebuild it any time with: newsletter-agent search --reindex", file=sys.stderr)
         return None
     if update.embedding_tokens:
+        # stderr: `search --json` and other output that programs read must stay clean.
         print(f"Search index: {update.embedded} new entries embedded with OpenAI "
-              f"({update.embedding_tokens:,} tokens).")
+              f"({update.embedding_tokens:,} tokens).", file=sys.stderr)
     return update
 
 

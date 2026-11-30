@@ -393,6 +393,11 @@ def latest_report_path(suffix: str = "json") -> Path | None:
     return reports[-1] if reports else None
 
 
+def list_report_paths(suffix: str = "json") -> list[Path]:
+    """Every saved inventory report, oldest first."""
+    return sorted((config.inventory_dir() / "reports").glob(f"inventory-*.{suffix}"))
+
+
 def load_latest_report() -> dict | None:
     path = latest_report_path()
     return json.loads(path.read_text(encoding="utf-8")) if path else None
