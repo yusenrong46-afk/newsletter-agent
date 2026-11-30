@@ -73,8 +73,8 @@ You bring your own Google OAuth client and OpenAI key, so your email never passe
 | `report [--open]` | Latest HTML report |
 | `brief [--yes] [--open]` | Summarizes new newsletter issues |
 | `schedule HH:MM` / `unschedule` | Daily briefing (launchd, systemd timer or Task Scheduler), after explicit consent |
-| `search QUERY [--mode hybrid\|lexical\|vector] [--publication P] [--days N] [--json]` | Hybrid BM25 + vector search over indexed briefing bullets, top stories, and subjects |
-| `chat` | Asks about your newsletters in the terminal (4 read-only tools) |
+| `search QUERY [--mode hybrid\|lexical\|vector] [--publication P] [--days N] [--json]` | Hybrid BM25 + vector search over indexed briefing bullets, top stories, and subjects. `search --reindex` rebuilds the index from your saved report and briefings |
+| `chat` | Asks about your newsletters in the terminal, with the same agent and tools as the workbench |
 | `ui [--demo] [--port 8765] [--no-open]` | Opt-in local React Agent Workbench bound strictly to `127.0.0.1` |
 | `demo [--open] [--real-model]` | Synthetic mailbox, real pipeline |
 | `eval [--real-model] [--runs N]` | Scores the AI on invented emails (standard, hard, briefing team) plus offline retrieval and tool-routing regression checks. `--runs` repeats it and reports the mean and range |
@@ -122,6 +122,7 @@ The model's only job is to label messages (newsletter, promotion, receipt…), w
   - partial results on interruption, and `--resume` without double counting;
   - classifications are cached by message ID and prompt/schema version, so reruns are cheap.
 - **Static HTML by default, opt-in local workbench:** `report` and `brief` produce self-contained HTML files with zero open ports and a strict CSP. `newsletter-agent ui` starts an opt-in local server bound strictly to `127.0.0.1` with Host-header (DNS rebinding), Origin, JSON Content-Type, and CSP enforcement.
+- **The search index is a cache:** it is rebuilt from saved reports and briefings, updated only after they are saved, and a failure there never fails a run. Unchanged entries are skipped, so a rerun costs almost nothing.
 - **Testing against reality found what mocks missed.** A real Ctrl-C on a live scan showed that an interrupted metadata read could break the totals, and that shutdown errors hid the saved report. A full 90-day scan of a real mailbox hit Gmail rate limits, so the retry count was raised. Each of these now has a regression test.
 
 ## Privacy and safety

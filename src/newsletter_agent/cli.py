@@ -103,12 +103,14 @@ def command_chat(args) -> int:
 
 
 def command_search(args) -> int:
-    from .search import run_search_command
+    from .search import MAX_SEARCH_DAYS, run_search_command
 
-    if args.days is not None and args.days < 1:
-        raise ValueError("--days must be at least 1")
+    if args.days is not None and not 1 <= args.days <= MAX_SEARCH_DAYS:
+        raise ValueError(f"--days must be between 1 and {MAX_SEARCH_DAYS}")
     if args.limit < 1:
         raise ValueError("--limit must be at least 1")
+    if not args.query and not args.reindex:
+        raise ValueError("Give something to search for, or --reindex to rebuild the index")
     return run_search_command(
         query=args.query,
         publication=args.publication,
@@ -116,6 +118,7 @@ def command_search(args) -> int:
         mode=args.mode,
         limit=args.limit,
         as_json=args.json,
+        reindex=args.reindex,
     )
 
 
@@ -186,13 +189,15 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("chat", help="Ask questions about your newsletters").set_defaults(handler=command_chat)
 
     search = commands.add_parser("search", help="Hybrid keyword + semantic search over indexed briefings and subjects")
-    search.add_argument("query", help="Topic, keyword, or question to search for")
+    search.add_argument("query", nargs="?", help="Topic, keyword, or question to search for")
     search.add_argument("--publication", help="Filter to publications whose name contains this text")
     search.add_argument("--days", type=int, help="Only search items from the last N days")
     search.add_argument("--mode", choices=("hybrid", "lexical", "vector"), default="hybrid",
                         help="Ranking mode (default: hybrid RRF)")
     search.add_argument("--limit", type=int, default=8, help="Maximum results to show (default: 8)")
     search.add_argument("--json", action="store_true", help="Print results as JSON")
+    search.add_argument("--reindex", action="store_true",
+                        help="Rebuild the search index from the saved report and briefings first")
     search.set_defaults(handler=command_search)
 
     ui = commands.add_parser("ui", help="Launch the local React Agent Workbench (127.0.0.1 only)")

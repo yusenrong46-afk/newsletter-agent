@@ -9,7 +9,14 @@ import httpx
 import pytest
 from starlette.testclient import TestClient
 
-from newsletter_agent.server import WorkbenchState, create_app
+from newsletter_agent import config
+from newsletter_agent.briefing import run_briefing
+from newsletter_agent.demo import OfflineModel, build_demo_mailbox, demo_gmail_client
+from newsletter_agent.inventory import run_inventory
+from newsletter_agent.scan import InventoryOptions
+from newsletter_agent.server import create_app
+from newsletter_agent.store import InventoryStore
+from newsletter_agent.workbench import DemoWorkbench
 
 FIXED_NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
 
@@ -32,6 +39,26 @@ def parse_sse(text: str) -> list[tuple[str, dict]]:
 
 
 LOCAL_URL = "http://127.0.0.1:8765"
+
+
+def save_demo_inventory_and_briefing(moment: datetime = FIXED_NOW) -> None:
+    """Fill the test's private data folder the way real `inventory` and `brief` runs would."""
+    async def run():
+        mailbox, model = build_demo_mailbox(moment), OfflineModel()
+        store = InventoryStore()
+        briefing_store = InventoryStore(checkpoint_name="briefing_checkpoint.json")
+        try:
+            async with demo_gmail_client(mailbox) as gmail:
+                await run_inventory(gmail, InventoryOptions(days=90, approved=True), store,
+                                    openai_factory=lambda: model, now=moment, demo=True)
+                await run_briefing(gmail, briefing_store, dict(config.DEFAULT_CONFIG["briefing"]),
+                                   config.briefings_dir(), openai_factory=lambda: model, approved=True,
+                                   now=moment, demo=True, remember=False)
+        finally:
+            briefing_store.close()
+            store.close()
+
+    asyncio.run(run())
 
 
 def test_demo_rest_endpoints_and_security_headers():
@@ -164,7 +191,7 @@ def test_inline_human_in_the_loop_approval_flow(decision):
         sock.listen(16)
         port = sock.getsockname()[1]
 
-        state = WorkbenchState(mode="demo", now=FIXED_NOW, approval_timeout=10.0)
+        state = DemoWorkbench(now=FIXED_NOW, approval_timeout=10.0)
         app = create_app(mode="demo", state=state)
         server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
         server_task = asyncio.create_task(server.serve(sockets=[sock]))
@@ -237,7 +264,7 @@ def test_disconnect_mid_approval_cleans_up_pending_approval_and_history():
         sock.listen(16)
         port = sock.getsockname()[1]
 
-        state = WorkbenchState(mode="demo", now=FIXED_NOW, approval_timeout=30.0)
+        state = DemoWorkbench(now=FIXED_NOW, approval_timeout=30.0)
         app = create_app(mode="demo", state=state)
         server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
         server_task = asyncio.create_task(server.serve(sockets=[sock]))
@@ -324,13 +351,10 @@ def test_live_async_agent_streams_tokens_and_runs_tools():
             return token_stream()
 
     async def run():
-        demo_state = WorkbenchState(mode="demo", now=FIXED_NOW)
-        await demo_state.startup()
+        app = create_app(mode="live", openai_client_factory=FakeStreamingOpenAI)
+        workbench = app.state.workbench
+        await workbench.startup()
         try:
-            # Reuse the populated report/index in live mode with a mocked AsyncOpenAI client.
-            demo_state.mode = "live"
-            demo_state.openai_client_factory = FakeStreamingOpenAI
-            app = create_app(mode="live", state=demo_state)
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url=LOCAL_URL) as client:
                 resp = await client.post("/api/chat/stream", json={"message": "How many publications?"})
@@ -338,12 +362,15 @@ def test_live_async_agent_streams_tokens_and_runs_tools():
                 events = parse_sse(resp.text)
                 deltas = [payload["delta"] for ev_type, payload in events if ev_type == "token"]
                 assert deltas == ["You have ", "7 observed ", "publications."]
+                tool_result = next(payload for ev_type, payload in events if ev_type == "tool_result")
+                assert tool_result["output"]["publications_observed"] == 7  # Read from the saved report.
                 done = dict(events)["done"]
                 assert done["answer"] == "You have 7 observed publications."
                 assert done["usage"]["total_tokens"] == 72
         finally:
-            await demo_state.shutdown()
+            await workbench.shutdown()
 
+    save_demo_inventory_and_briefing()
     asyncio.run(run())
 
 
@@ -408,7 +435,7 @@ def test_live_agent_rejects_malformed_tool_args_and_rolls_back_on_failed_stream(
 
 
 def test_session_history_truncates_on_user_turn_boundary():
-    state = WorkbenchState(mode="demo", now=FIXED_NOW)
+    state = DemoWorkbench(now=FIXED_NOW)
     items: list[dict] = []
     # 50 turns of 3 items each = 150 items (> MAX_SESSION_ITEMS = 120)
     for i in range(50):
@@ -444,3 +471,115 @@ def test_spa_serving_and_path_traversal_guard(tmp_path):
         symlink_attempt = client.get("/leak.txt")
         assert symlink_attempt.status_code == 200 and "TOP SECRET" not in symlink_attempt.text
 
+
+
+# --- Request limits, fresh data, and staying off the event loop ---------------------
+
+def test_search_days_are_limited_instead_of_crashing_the_server():
+    with TestClient(create_app(mode="demo", now=FIXED_NOW), base_url=LOCAL_URL) as client:
+        huge = client.get("/api/search", params={"q": "otters", "days": "99999999999999"})
+        assert huge.status_code == 400 and "between 1 and 3650" in huge.json()["error"]
+        assert client.get("/api/search", params={"q": "otters", "days": "3650"}).status_code == 200
+
+
+def test_another_sites_page_cannot_make_the_api_do_work():
+    with TestClient(create_app(mode="demo", now=FIXED_NOW), base_url=LOCAL_URL) as client:
+        assert client.get("/api/search", params={"q": "otters"},
+                          headers={"Origin": "https://evil.example"}).status_code == 403
+        assert client.get("/api/inventory", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+        assert client.get("/api/search", params={"q": "otters"},
+                          headers={"Origin": LOCAL_URL, "Sec-Fetch-Site": "same-origin"}).status_code == 200
+
+
+def test_search_runs_in_a_worker_thread_on_a_read_only_connection():
+    import sqlite3
+    import threading
+
+    from newsletter_agent.search import SearchService
+
+    threads = []
+    real_search = SearchService.search
+
+    def recording_search(self, *args, **kwargs):
+        threads.append(threading.get_ident())
+        return real_search(self, *args, **kwargs)
+
+    async def run():
+        workbench = DemoWorkbench(now=FIXED_NOW)
+        app = create_app(state=workbench)
+        await workbench.startup()
+        try:
+            SearchService.search = recording_search
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url=LOCAL_URL) as client:
+                found = await client.get("/api/search", params={"q": "river otters"})
+                assert found.json()["total_results"] > 0
+                answer = await client.post("/api/chat/stream", json={"message": "Which newsletter mentioned otters?"})
+                assert "Field Notes Daily" in dict(parse_sse(answer.text))["done"]["answer"]
+            assert len(threads) == 2 and threading.get_ident() not in threads  # The page search and the chat tool.
+            connection = workbench.search._open()
+            try:
+                with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                    connection.execute("DELETE FROM search_docs")
+            finally:
+                connection.close()
+        finally:
+            SearchService.search = real_search
+            await workbench.shutdown()
+
+    asyncio.run(run())
+
+
+def test_live_workbench_shows_new_files_without_a_restart_and_survives_a_damaged_one():
+    save_demo_inventory_and_briefing()
+    with TestClient(create_app(mode="live"), base_url=LOCAL_URL) as client:
+        assert client.get("/api/inventory").json()["report"]["counts"]["publications_observed"] == 7
+        first = client.get("/api/briefings").json()
+        assert first["available"] is True and len(first["history"]) == 1
+        assert client.get("/api/search", params={"q": "river otters"}).json()["total_results"] > 0
+
+        # A newer briefing that is damaged: the good one stays on screen and the server keeps answering.
+        damaged = config.briefings_dir() / "2026-06-02.json"
+        damaged.write_text("{not json", encoding="utf-8")
+        after_damage = client.get("/api/briefings").json()
+        assert after_damage["available"] is True
+        assert after_damage["latest"]["generated_at"] == first["latest"]["generated_at"]
+        assert [entry["filename"] for entry in after_damage["history"]] == ["2026-06-01.json"]
+
+        # A newer report written by a later run shows up on the next request.
+        reports = config.inventory_dir() / "reports"
+        newest = json.loads(sorted(reports.glob("inventory-*.json"))[-1].read_text(encoding="utf-8"))
+        newest["counts"]["publications_observed"] = 99
+        (reports / "inventory-99991231T000000000000Z.json").write_text(json.dumps(newest), encoding="utf-8")
+        assert client.get("/api/inventory").json()["report"]["counts"]["publications_observed"] == 99
+
+
+def test_live_workbench_starts_when_the_only_briefing_file_is_damaged():
+    (config.briefings_dir() / "2026-06-01.json").write_text("{not json", encoding="utf-8")
+    with TestClient(create_app(mode="live"), base_url=LOCAL_URL) as client:
+        body = client.get("/api/briefings").json()
+        assert body == {"available": False, "latest": None, "history": []}
+        assert client.get("/api/status").json()["has_briefing"] is False
+
+
+def test_the_browser_opens_only_after_the_server_is_listening(monkeypatch):
+    import threading
+    import time
+
+    from newsletter_agent import server
+
+    opened = []
+    monkeypatch.setattr(server.webbrowser, "open", lambda url: opened.append((url, fake.started)))
+    fake = SimpleNamespace(started=False, should_exit=False)
+    waiter = threading.Thread(target=server._open_browser_when_listening, args=(fake, LOCAL_URL))
+    waiter.start()
+    time.sleep(0.15)
+    assert opened == []  # Still starting: nothing opened yet.
+    fake.started = True
+    waiter.join(timeout=5)
+    assert opened == [(LOCAL_URL, True)]
+
+    # A server that gives up before it ever listens (port in use) opens nothing.
+    failed = SimpleNamespace(started=False, should_exit=True)
+    server._open_browser_when_listening(failed, LOCAL_URL)
+    assert len(opened) == 1
