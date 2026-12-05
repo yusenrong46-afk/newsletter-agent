@@ -54,6 +54,28 @@ def test_demo_writes_a_labelled_site(tmp_path):
         assert "DEMO DATA" in html and "Content-Security-Policy" in html
 
 
+def test_offline_summary_skips_an_html_heading_that_repeats_the_subject():
+    # An HTML-only issue's first paragraph is often the subject with no full stop.
+    issue = {"subject": "Field Notes Daily: River otters return",
+             "text": "Field Notes Daily: River otters return\nVolunteers counted otters on three rivers."}
+    assert demo.summarize_offline(issue) == ["Volunteers counted otters on three rivers."]
+
+
+def test_offline_summary_ends_a_sentence_at_a_line_break():
+    issue = {"subject": "Weekly notes", "text": "A heading with no stop\nThe body sentence. A second one."}
+    assert demo.summarize_offline(issue) == ["A heading with no stop"]
+    assert demo.summarize_offline({"subject": "Only", "text": "Only"}) == []
+
+
+def test_demo_briefing_has_no_run_together_html_issue(tmp_path):
+    (tmp_path / "site").mkdir()
+    _, briefing, _ = run(tmp_path)
+    texts = [bullet["text"] if isinstance(bullet, dict) else bullet
+             for section in briefing["sections"] for issue in section["issues"] for bullet in issue["bullets"]]
+    assert "Volunteers counted otters on three rivers." in texts
+    assert not any("River otters return Volunteers" in text for text in texts)
+
+
 def test_demo_command_needs_no_accounts(tmp_path, monkeypatch):
     def no_real_model():
         raise AssertionError("The offline demo must not create an OpenAI client.")

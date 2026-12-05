@@ -262,8 +262,17 @@ def classify_offline(item: dict) -> MessageClassification:
 
 
 def summarize_offline(issue: dict) -> list[str]:
-    first_sentence = re.split(r"(?<=[.!?])\s", issue["text"].strip(), maxsplit=1)[0]
-    return [first_sentence[:200]] if first_sentence else []
+    """Offline summary: the first sentence of the body that says more than the subject line.
+
+    A line break ends a sentence too. HTML issues often open with a heading that has no
+    full stop (often the subject again), which would otherwise run into the next paragraph.
+    """
+    subject = issue.get("subject", "").strip().rstrip(".!?").casefold()
+    for sentence in re.split(r"(?<=[.!?])\s+|\s*\n+\s*", issue["text"].strip()):
+        sentence = sentence.strip()
+        if sentence and sentence.rstrip(".!?").casefold() != subject:
+            return [sentence[:200]]
+    return []
 
 
 def content_words(text: str) -> set[str]:
