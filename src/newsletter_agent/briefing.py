@@ -37,6 +37,7 @@ from .gmail_client import (
 from .html_report import page
 from .inventory import run_inventory
 from .scan import InventoryOptions, progress, utc_iso
+from .search import update_index_safely
 from .store import InventoryStore
 
 BRIEFING_PROMPT_VERSION = "1"
@@ -456,13 +457,11 @@ async def run_briefing(gmail, store: InventoryStore, settings: dict, directory: 
     window = (report["run"]["window_start_ms"], report["run"]["window_end_ms"])
     briefing = build_briefing(issues, summary, report, window, notes, team)
     briefing["path"] = str(save_briefing(briefing, directory, moment, demo))
-    from .search import HybridSearchIndex, resolve_embedder
-
-    allow_remote = not demo and bool(approved)
-    HybridSearchIndex(store).index_briefing(briefing, embedder=resolve_embedder(allow_remote=allow_remote))
     if remember and briefing_succeeded(briefing):
         config.write_private_file(directory / "briefing_state.json",
                                   json.dumps({"last_success_end_ms": window[1]}))
+    # Last, and never fatal: the search index is a cache of what was just saved.
+    update_index_safely(store, briefing=briefing, allow_remote=not demo and bool(approval["granted"]))
     return briefing
 
 

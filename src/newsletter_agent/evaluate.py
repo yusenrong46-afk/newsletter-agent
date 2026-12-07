@@ -462,11 +462,14 @@ def load_chat_tool_eval_cases() -> dict:
 
 
 def score_retrieval_mode(queries: list[dict], retrieved_by_query: dict[str, list[str]]) -> dict:
-    """Compute Recall@3, Recall@5, MRR, and per-kind Recall@3 for one search mode."""
+    """Recall@3, Recall@5, MRR and per-kind Recall@3 for one search mode, over the queries that
+    have an answer. Queries with no relevant document are scored apart: the right result is nothing."""
     r3_hits, r5_hits, rr_sum = 0, 0, 0.0
     by_kind: dict[str, list[int]] = {}
     details = []
-    for item in queries:
+    answerable = [item for item in queries if item["relevant_doc_ids"]]
+    no_answer = [item for item in queries if not item["relevant_doc_ids"]]
+    for item in answerable:
         qid = item["id"]
         relevant = set(item["relevant_doc_ids"])
         ranked = retrieved_by_query.get(qid, [])
@@ -488,15 +491,21 @@ def score_retrieval_mode(queries: list[dict], retrieved_by_query: dict[str, list
             "id": qid, "query": item["query"], "kind": kind,
             "hit_at_3": bool(hit3), "reciprocal_rank": round(rr, 4), "top_3": top3,
         })
-    total = len(queries) or 1
+    noisy = [item for item in no_answer if retrieved_by_query.get(item["id"])]
+    for item in no_answer:
+        details.append({"id": item["id"], "query": item["query"], "kind": "no_answer",
+                        "returned": len(retrieved_by_query.get(item["id"], []))})
+    total = len(answerable) or 1
     return {
-        "queries": len(queries),
+        "queries": len(answerable),
         "recall_at_3": round(r3_hits / total, 4),
         "recall_at_5": round(r5_hits / total, 4),
         "mrr": round(rr_sum / total, 4),
         "by_kind_recall_at_3": {
             kind: round(sum(vals) / len(vals), 4) for kind, vals in sorted(by_kind.items()) if vals
         },
+        "no_answer_queries": len(no_answer),
+        "no_answer_clean": round(1 - len(noisy) / len(no_answer), 4) if no_answer else None,
         "details": details,
     }
 
@@ -780,6 +789,7 @@ def render_retrieval_html(retrieval: dict | None) -> str:
   {card(f"{hybrid['mrr']:.3f}", 'hybrid RRF MRR')}
   {card(percent(modes['lexical']['recall_at_3']), 'BM25 lexical Recall@3')}
   {card(percent(modes['vector']['recall_at_3']), 'vector-only Recall@3')}
+  {card(percent(hybrid.get('no_answer_clean')), 'no-answer queries left empty')}
   {card(retrieval['queries'], 'eval queries')}
 </div>
 <div class="table-wrap"><table><thead><tr><th>Mode</th><th class="num">Recall@3</th><th class="num">Recall@5</th>
@@ -849,7 +859,8 @@ def summary_lines(result: dict) -> list[str]:
             f"Retrieval ({retrieval['queries']} queries, {retrieval['embedder']}): "
             f"Hybrid RRF Recall@3 {percent(modes['hybrid']['recall_at_3'])} (MRR {modes['hybrid']['mrr']:.3f}) vs "
             f"BM25 {percent(modes['lexical']['recall_at_3'])} (MRR {modes['lexical']['mrr']:.3f}) vs "
-            f"Vector {percent(modes['vector']['recall_at_3'])} (MRR {modes['vector']['mrr']:.3f})")
+            f"Vector {percent(modes['vector']['recall_at_3'])} (MRR {modes['vector']['mrr']:.3f}); "
+            f"no-answer queries left empty: {percent(modes['hybrid'].get('no_answer_clean'))}")
     chat_tools = result.get("chat_tools")
     if chat_tools:
         lines.append(

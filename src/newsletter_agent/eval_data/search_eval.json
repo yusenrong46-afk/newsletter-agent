@@ -290,6 +290,48 @@
       "kind": "lexical",
       "relevant_doc_ids": ["eval:field-wetland"],
       "note": "Rare exact nouns without broad concept anchors"
+    },
+    {
+      "id": "q-none-gibberish-1",
+      "query": "zzqx vvkpw",
+      "kind": "no_answer",
+      "relevant_doc_ids": [],
+      "note": "Made-up words: the right result is nothing"
+    },
+    {
+      "id": "q-none-gibberish-2",
+      "query": "blorptastic fizzwhomp",
+      "kind": "no_answer",
+      "relevant_doc_ids": [],
+      "note": "Made-up words: the right result is nothing"
+    },
+    {
+      "id": "q-none-gibberish-3",
+      "query": "qwrtp lkjhg mnbvc",
+      "kind": "no_answer",
+      "relevant_doc_ids": [],
+      "note": "Keyboard mash: the right result is nothing"
+    },
+    {
+      "id": "q-none-offtopic-1",
+      "query": "medieval castle architecture",
+      "kind": "no_answer",
+      "relevant_doc_ids": [],
+      "note": "A real topic that no document covers"
+    },
+    {
+      "id": "q-none-offtopic-2",
+      "query": "underwater basket weaving championship",
+      "kind": "no_answer",
+      "relevant_doc_ids": [],
+      "note": "A real topic that no document covers"
+    },
+    {
+      "id": "q-none-offtopic-3",
+      "query": "celebrity wedding photos",
+      "kind": "no_answer",
+      "relevant_doc_ids": [],
+      "note": "A real topic that no document covers"
     }
   ]
 }

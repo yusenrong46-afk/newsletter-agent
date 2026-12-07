@@ -4,22 +4,25 @@ Opt-in local Starlette + Uvicorn server bound strictly to 127.0.0.1.
 Static HTML reports (`newsletter-agent report` and `brief`) remain zero-port;
 this server powers the interactive React Agent Workbench with:
 
-  - REST endpoints for inventory, briefings, and hybrid semantic search
-  - Server-Sent Events (SSE) streaming for the async tool-using agent
+  - REST endpoints for inventory, briefings, and hybrid search
+  - Server-Sent Events (SSE) streaming for the tool-using agent
   - Inline human-in-the-loop approval for `summarize_newsletters`
-  - Zero-credential `--demo` mode running the real local tools + in-memory MCP server
+
+This module is routing and request safety only. What is shown and which agent
+answers lives in workbench.py (demo or live), behind one interface.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-import tempfile
+import threading
+import time
 import uuid
 import webbrowser
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -31,29 +34,16 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Respon
 from starlette.routing import Route
 
 from . import config
-from .briefing import Budget, run_briefing, summarize_issues
-from .chat import (
-    CHAT_SUMMARY_BUDGET,
-    TOOLS,
-    stream_agent_turn,
-    stream_demo_agent_turn,
-    summarize_with_gmail,
-)
-from .classify import OPENAI_SDK_RETRIES, OPENAI_TIMEOUT_SECONDS
-from .demo import OfflineModel, SyntheticGmail, build_demo_mailbox, demo_gmail_client
-from .inventory import run_inventory
-from .scan import InventoryOptions
-from .search import HybridSearchIndex, SearchMode, resolve_query_embedder, sync_saved_artifacts_to_index
-from .store import InventoryStore, list_briefing_paths, load_latest_briefing, load_latest_report
+from .chat import TOOLS
+from .search import MAX_SEARCH_DAYS, SearchMode
+from .workbench import DEFAULT_APPROVAL_TIMEOUT, Workbench, make_workbench
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
-MAX_SESSIONS = 50
-MAX_SESSION_ITEMS = 120
 MAX_MESSAGE_CHARS = 4000
 MAX_QUERY_CHARS = 500
 MAX_BODY_BYTES = 64 * 1024
-DEFAULT_APPROVAL_TIMEOUT = 120.0
+MAX_SEARCH_RESULTS = 30
 LOCAL_ORIGINS = frozenset({"127.0.0.1", "localhost", "::1"})
 # The React bundle is served from this server only: no inline scripts, no third-party hosts.
 CONTENT_SECURITY_POLICY = (
@@ -90,14 +80,16 @@ class LocalSecurityMiddleware(BaseHTTPMiddleware):
         if not _is_allowed_host(request.headers.get("host")):
             return JSONResponse({"error": "Unknown host. Open the workbench via 127.0.0.1 or localhost."},
                                 status_code=421)
-        if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.url.path.startswith("/api/"):
+        if request.url.path.startswith("/api/"):
+            # Another site's page cannot read our replies, but it must not make us do work either.
             origin = request.headers.get("origin")
-            if origin and not _is_allowed_origin(origin):
+            if (origin and not _is_allowed_origin(origin)) or request.headers.get("sec-fetch-site") == "cross-site":
                 return JSONResponse({"error": "Cross-origin requests are not allowed."}, status_code=403)
-            # Requiring JSON rules out "simple" cross-site form/text POSTs that skip CORS preflight.
-            content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-            if content_type != "application/json":
-                return JSONResponse({"error": "Content-Type must be application/json."}, status_code=415)
+            if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+                # Requiring JSON rules out "simple" cross-site form/text POSTs that skip CORS preflight.
+                content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                if content_type != "application/json":
+                    return JSONResponse({"error": "Content-Type must be application/json."}, status_code=415)
         response: Response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
@@ -131,191 +123,6 @@ def _sse_frame(event_type: str, payload: dict[str, Any]) -> str:
     return f"event: {event_type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-class WorkbenchState:
-    """Holds server state: SQLite store, search index, reports, sessions, and approval futures."""
-
-    def __init__(
-        self,
-        *,
-        mode: Literal["demo", "live"] = "demo",
-        approval_timeout: float = DEFAULT_APPROVAL_TIMEOUT,
-        now: datetime | None = None,
-        openai_client_factory: Callable[[], Any] | None = None,
-        ui_dist_dir: Path | None = None,
-    ):
-        self.mode: Literal["demo", "live"] = mode
-        self.approval_timeout = approval_timeout
-        self.now = now
-        self.openai_client_factory = openai_client_factory
-        self.ui_dist_dir = ui_dist_dir or UI_DIST_DIR
-
-        self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
-        self.store: InventoryStore | None = None
-        self.search_index: HybridSearchIndex | None = None
-        self.report: dict[str, Any] | None = None
-        self.briefing: dict[str, Any] | None = None
-        self.briefing_history: list[dict[str, Any]] = []
-        self.demo_mailbox: SyntheticGmail | None = None
-        self.sessions: dict[str, list[dict[str, Any]]] = {}
-        self.active_sessions: set[str] = set()
-        self.pending_approvals: dict[str, asyncio.Future[bool]] = {}
-        self._ready = False
-
-    async def startup(self) -> None:
-        if self._ready:
-            return
-        if self.mode == "demo":
-            await self._startup_demo()
-        else:
-            self._startup_live()
-        self._ready = True
-
-    async def _startup_demo(self) -> None:
-        moment = self.now or datetime.now(UTC)
-        self.now = moment
-        self._temp_dir = tempfile.TemporaryDirectory(prefix="newsletter-agent-ui-demo-")
-        root = Path(self._temp_dir.name)
-        briefings_dir = root / "briefings"
-        briefings_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-
-        mailbox = build_demo_mailbox(moment)
-        self.demo_mailbox = mailbox
-        model = OfflineModel()
-        settings: dict[str, Any] = dict(config.DEFAULT_CONFIG["briefing"])
-
-        store = InventoryStore(root / "inventory")
-        briefing_store = InventoryStore(root / "inventory", checkpoint_name="briefing_checkpoint.json")
-        try:
-            async with demo_gmail_client(mailbox) as gmail:
-                self.report = await run_inventory(
-                    gmail,
-                    InventoryOptions(days=90, approved=True, quiet=True),
-                    store,
-                    openai_factory=lambda: model,
-                    now=moment,
-                    demo=True,
-                )
-                self.briefing = await run_briefing(
-                    gmail,
-                    briefing_store,
-                    settings,
-                    briefings_dir,
-                    openai_factory=lambda: model,
-                    approved=True,
-                    now=moment,
-                    demo=True,
-                    remember=False,
-                )
-        finally:
-            briefing_store.close()
-
-        self.store = store
-        self.search_index = HybridSearchIndex(store)
-        if self.briefing:
-            self.briefing_history = [self._briefing_summary(self.briefing)]
-
-    def _startup_live(self) -> None:
-        self.report = load_latest_report()
-        self.briefing = load_latest_briefing()
-        self.store = InventoryStore()
-        self.search_index = HybridSearchIndex(self.store)
-        if self.search_index.count_documents() == 0:
-            sync_saved_artifacts_to_index(self.store)
-        history: list[dict[str, Any]] = []
-        for path in reversed(list_briefing_paths()[-14:]):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            history.append(self._briefing_summary(data, filename=path.name))
-        self.briefing_history = history
-
-    @staticmethod
-    def _briefing_summary(briefing: dict[str, Any], filename: str = "") -> dict[str, Any]:
-        counts = briefing.get("counts", {})
-        return {
-            "date": str(briefing.get("generated_at", ""))[:10],
-            "filename": filename,
-            "window": briefing.get("window", ""),
-            "summarized": counts.get("summarized", 0),
-            "publications": counts.get("publications", 0),
-            "top_stories": counts.get("top_stories", len(briefing.get("top_stories", []))),
-        }
-
-    async def shutdown(self) -> None:
-        for future in list(self.pending_approvals.values()):
-            if not future.done():
-                future.set_result(False)
-        self.pending_approvals.clear()
-        if self.store is not None:
-            self.store.close()
-            self.store = None
-        if self._temp_dir is not None:
-            self._temp_dir.cleanup()
-            self._temp_dir = None
-        self._ready = False
-
-    def get_session(self, session_id: str) -> list[dict[str, Any]]:
-        if session_id not in self.sessions:
-            if len(self.sessions) >= MAX_SESSIONS:
-                idle = [sid for sid in self.sessions if sid not in self.active_sessions]
-                if idle:
-                    del self.sessions[idle[0]]
-            self.sessions[session_id] = []
-        history = self.sessions[session_id]
-        if len(history) > MAX_SESSION_ITEMS:
-            # Cut on a user-turn boundary: an orphaned function_call_output or reasoning item
-            # at the head of the input makes the Responses API reject every later turn.
-            start = len(history) - MAX_SESSION_ITEMS
-            while start < len(history) and history[start].get("role") != "user":
-                start += 1
-            del history[:start]
-        return history
-
-    def make_openai_client(self) -> Any:
-        if self.openai_client_factory is not None:
-            return self.openai_client_factory()
-        from openai import AsyncOpenAI
-
-        return AsyncOpenAI(
-            api_key=config.get_api_key(),
-            timeout=OPENAI_TIMEOUT_SECONDS,
-            max_retries=OPENAI_SDK_RETRIES,
-        )
-
-    async def summarize_for_mode(self, issues: list[dict]) -> Any:
-        if self.mode == "demo" and self.demo_mailbox is not None:
-            model = OfflineModel()
-            budget = Budget(CHAT_SUMMARY_BUDGET.max_calls, CHAT_SUMMARY_BUDGET.max_tokens)
-            async with demo_gmail_client(self.demo_mailbox) as gmail:
-                return await summarize_issues(gmail, model, issues, budget)
-        return await summarize_with_gmail(issues)
-
-    def create_approval(self, request_event: dict[str, Any]) -> asyncio.Task[bool]:
-        """Register the approval future immediately (before SSE yield) and return a task awaiting it."""
-        approval_id = str(request_event["approval_id"])
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future[bool] = loop.create_future()
-        self.pending_approvals[approval_id] = future
-
-        async def _wait() -> bool:
-            try:
-                return bool(await asyncio.wait_for(future, timeout=self.approval_timeout))
-            except TimeoutError:
-                return False
-            finally:
-                self.pending_approvals.pop(approval_id, None)
-
-        return loop.create_task(_wait())
-
-    def resolve_approval(self, approval_id: str, approved: bool) -> bool:
-        future = self.pending_approvals.get(approval_id)
-        if future is None or future.done():
-            return False
-        future.set_result(bool(approved))
-        return True
-
-
 def _placeholder_html(mode: str) -> str:
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Newsletter Agent Workbench</title></head>
@@ -336,20 +143,20 @@ def _placeholder_html(mode: str) -> str:
 def create_app(
     *,
     mode: Literal["demo", "live"] = "demo",
-    state: WorkbenchState | None = None,
+    state: Workbench | None = None,
     approval_timeout: float = DEFAULT_APPROVAL_TIMEOUT,
     now: datetime | None = None,
     openai_client_factory: Callable[[], Any] | None = None,
     ui_dist_dir: Path | None = None,
 ) -> Starlette:
     """Create the Starlette ASGI application for the local Agent Workbench."""
-    wb = state or WorkbenchState(
-        mode=mode,
-        approval_timeout=approval_timeout,
-        now=now,
-        openai_client_factory=openai_client_factory,
-        ui_dist_dir=ui_dist_dir,
-    )
+    if state is None:
+        options: dict[str, Any] = {"approval_timeout": approval_timeout, "now": now}
+        if mode == "live" and openai_client_factory is not None:
+            options["openai_client_factory"] = openai_client_factory
+        state = make_workbench(mode, **options)
+    wb = state
+    dist_dir = ui_dist_dir or UI_DIST_DIR
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
@@ -360,30 +167,25 @@ def create_app(
             await wb.shutdown()
 
     async def api_status(_request: Request) -> JSONResponse:
-        doc_count = wb.search_index.count_documents() if wb.search_index else 0
-        models = wb.search_index.stored_embedding_models() if wb.search_index else {}
+        search = wb.search
         return JSONResponse({
             "mode": wb.mode,
-            "model": "offline-demo-agent" if wb.mode == "demo" else config.MODEL,
+            "model": wb.model_label,
             "has_api_key": config.has_api_key(),
             "has_inventory": wb.report is not None,
             "has_briefing": wb.briefing is not None,
-            "indexed_documents": doc_count,
-            "embedding_models": models,
+            "indexed_documents": await asyncio.to_thread(search.count_documents) if search else 0,
+            "embedding_models": await asyncio.to_thread(search.embedding_models) if search else {},
             "tools": [tool["name"] for tool in TOOLS],
         })
 
     async def api_inventory(_request: Request) -> JSONResponse:
-        if wb.report is None:
-            return JSONResponse({"available": False, "report": None})
-        return JSONResponse({"available": True, "report": wb.report})
+        report = wb.report
+        return JSONResponse({"available": report is not None, "report": report})
 
     async def api_briefings(_request: Request) -> JSONResponse:
-        return JSONResponse({
-            "available": wb.briefing is not None,
-            "latest": wb.briefing,
-            "history": wb.briefing_history,
-        })
+        briefing = wb.briefing
+        return JSONResponse({"available": briefing is not None, "latest": briefing, "history": wb.briefing_history})
 
     async def api_search(request: Request) -> JSONResponse:
         query = request.query_params.get("q", "").strip()
@@ -399,26 +201,18 @@ def create_app(
             limit = int(raw_limit)
         except ValueError:
             return JSONResponse({"error": "days and limit must be integers."}, status_code=400)
-        if days is not None and days < 1:
-            return JSONResponse({"error": "days must be at least 1."}, status_code=400)
-        limit = min(max(limit, 1), 30)
+        if days is not None and not 1 <= days <= MAX_SEARCH_DAYS:
+            return JSONResponse({"error": f"days must be between 1 and {MAX_SEARCH_DAYS}."}, status_code=400)
+        limit = min(max(limit, 1), MAX_SEARCH_RESULTS)
 
-        if not query or wb.search_index is None:
+        if not query or wb.search is None:
             return JSONResponse({"query": query, "mode": search_mode, "total_results": 0, "results": []})
         if len(query) > MAX_QUERY_CHARS:
             return JSONResponse({"error": f"q exceeds {MAX_QUERY_CHARS} characters."}, status_code=400)
 
-        ref_ms = int(wb.now.timestamp() * 1000) if wb.now is not None else None
-        active_embedder = resolve_query_embedder(wb.search_index, allow_remote=(wb.mode == "live"))
-        hits = wb.search_index.search(
-            query,
-            mode=search_mode,
-            embedder=active_embedder,
-            publication=publication,
-            days=days,
-            limit=limit,
-            now_ms=ref_ms,
-        )
+        hits = await wb.search.search_async(
+            query, mode=search_mode, publication=publication, days=days, limit=limit,
+            now_ms=int(wb.now.timestamp() * 1000) if wb.now is not None else None)
         return JSONResponse({
             "query": query,
             "mode": search_mode,
@@ -461,34 +255,7 @@ def create_app(
             wb.active_sessions.add(session_id)
             try:
                 yield _sse_frame("session", {"session_id": session_id, "mode": wb.mode})
-                if wb.mode == "demo":
-                    stream = stream_demo_agent_turn(
-                        message,
-                        conversation,
-                        report=wb.report,
-                        search_index=wb.search_index,
-                        request_approval=wb.create_approval,
-                        summarize_fn=wb.summarize_for_mode,
-                        now=wb.now,
-                    )
-                else:
-                    try:
-                        client = wb.make_openai_client()
-                    except (ValueError, OSError) as error:
-                        yield _sse_frame("error", {"message": f"OpenAI API key is not configured: {error}"})
-                        return
-                    stream = stream_agent_turn(
-                        client,
-                        message,
-                        conversation,
-                        report=wb.report,
-                        search_index=wb.search_index,
-                        request_approval=wb.create_approval,
-                        summarize_fn=wb.summarize_for_mode,
-                        now=wb.now,
-                    )
-
-                async for event in stream:
+                async for event in wb.agent_turn(message, conversation):
                     yield _sse_frame(str(event.get("type", "message")), event)
             except asyncio.CancelledError:
                 raise
@@ -538,7 +305,7 @@ def create_app(
         rel = request.path_params.get("path", "").lstrip("/")
         if rel == "api" or rel.startswith("api/"):
             return JSONResponse({"error": "Not found."}, status_code=404)
-        dist = wb.ui_dist_dir.resolve()
+        dist = dist_dir.resolve()
         index_html = dist / "index.html"
         if not index_html.is_file():
             return HTMLResponse(_placeholder_html(wb.mode))
@@ -566,6 +333,16 @@ def create_app(
     return app
 
 
+def _open_browser_when_listening(server: Any, url: str, give_up_after: float = 120.0) -> None:
+    """Open the page only once the server can answer; opening it sooner shows a connection error."""
+    deadline = time.monotonic() + give_up_after
+    while time.monotonic() < deadline and not server.should_exit:
+        if server.started:
+            webbrowser.open(url)
+            return
+        time.sleep(0.05)
+
+
 def run_ui_command(demo: bool = False, port: int = DEFAULT_PORT, open_browser: bool = True) -> int:
     """CLI handler for `newsletter-agent ui [--demo] [--port 8765] [--no-open]`."""
     import uvicorn
@@ -577,8 +354,8 @@ def run_ui_command(demo: bool = False, port: int = DEFAULT_PORT, open_browser: b
     print(f"Starting Newsletter Agent Workbench ({mode} mode) on {url}")
     if mode == "demo":
         print("Demo mode: synthetic mailbox, real local tools and in-memory MCP server. No Gmail or OpenAI key needed.")
+    server = uvicorn.Server(uvicorn.Config(create_app(mode=mode), host=DEFAULT_HOST, port=port, log_level="warning"))
     if open_browser:
-        webbrowser.open(url)
-    app = create_app(mode=mode)
-    uvicorn.run(app, host=DEFAULT_HOST, port=port, log_level="warning")
+        threading.Thread(target=_open_browser_when_listening, args=(server, url), daemon=True).start()
+    server.run()
     return 0

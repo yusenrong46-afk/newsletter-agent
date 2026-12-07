@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<meta name="referrer" content="no-referrer">
+<title>Classification quality</title>
+<style>
+:root {
+  --bg: #f7f7f5; --surface: #ffffff; --text: #1d1d1b; --muted: #6b6b66; --border: #e3e2dd;
+  --accent: #2f5bd3; --accent-soft: #e8eefc; --good: #1f7a4d; --good-soft: #e3f3ea;
+  --warn: #9a5b00; --warn-soft: #fbefdc; --bar: #2f5bd3;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #141413; --surface: #1d1d1b; --text: #ecebe6; --muted: #a3a29b; --border: #33322f;
+    --accent: #8aa8ff; --accent-soft: #1f2a48; --good: #6fd3a0; --good-soft: #17342a;
+    --warn: #f0b45c; --warn-soft: #3a2a12; --bar: #8aa8ff;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 1100px; margin: 0 auto; padding: 24px 16px 64px; }
+h1 { font-size: 26px; margin: 0 0 4px; } h2 { font-size: 18px; margin: 32px 0 12px; }
+.muted { color: var(--muted); } .small { font-size: 13px; }
+.demo { display: inline-block; background: var(--warn-soft); color: var(--warn); border-radius: 6px;
+  padding: 2px 8px; font-size: 12px; font-weight: 600; letter-spacing: .04em; margin-bottom: 8px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-top: 20px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+.card .value { font-size: 26px; font-weight: 650; } .card .label { color: var(--muted); font-size: 13px; }
+.badge { display: inline-block; border-radius: 999px; padding: 1px 9px; font-size: 12px; font-weight: 600; }
+.badge.good { background: var(--good-soft); color: var(--good); }
+.badge.warn { background: var(--warn-soft); color: var(--warn); }
+.badge.info { background: var(--accent-soft); color: var(--accent); }
+.bars { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+.bar-row { display: grid; grid-template-columns: 140px 1fr 56px; gap: 10px; align-items: center; margin: 6px 0; }
+.bar-track { background: var(--bg); border-radius: 4px; height: 12px; overflow: hidden; }
+.bar-fill { background: var(--bar); height: 100%; border-radius: 4px; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.controls input, .controls select { font: inherit; padding: 6px 10px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--surface); color: var(--text); }
+.controls input { flex: 1 1 220px; }
+.table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; min-width: 640px; }
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { font-size: 13px; color: var(--muted); font-weight: 600; user-select: none; white-space: nowrap; }
+th[data-sort] { cursor: pointer; }
+th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
+tr:last-child td { border-bottom: none; }
+details summary { cursor: pointer; } details .detail { color: var(--muted); font-size: 13px; margin-top: 6px; }
+ul.notes li { margin: 4px 0; }
+.section { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin: 12px 0; }
+.section h3 { margin: 0 0 8px; font-size: 16px; }
+.source { color: var(--muted); font-size: 13px; }
+.advice { display: grid; gap: 8px; }
+.advice-item { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
+  display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: baseline; }
+.advice-item .reason { grid-column: 1 / -1; color: var(--muted); font-size: 13px; }
+.spark { display: block; }
+.spark polyline { fill: none; stroke: var(--accent); stroke-width: 1.5; }
+.spark circle { fill: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+
+
+<h1>Classification quality</h1>
+
+<p class="muted">offline stand-in (keyword rules) · 96 synthetic emails · status complete
+· ship bar: subscription F1 ≥ 90.0% (met)</p>
+<div class="cards">
+  <div class="card"><div class="value">93.0%</div><div class="label">subscription detection F1</div></div>
+  <div class="card"><div class="value">76.3%</div><div class="label">category accuracy</div></div>
+  <div class="card"><div class="value">69.0%</div><div class="label">macro F1 over categories</div></div>
+  <div class="card"><div class="value">100.0%</div><div class="label">subscriptions reaching the model</div></div>
+  <div class="card"><div class="value">0.0%</div><div class="label">unresolved answers</div></div>
+  <div class="card"><div class="value">0</div><div class="label">tokens per 1,000 emails</div></div>
+</div>
+<h2>Per category (emails that reached the model)</h2>
+<div class="table-wrap"><table><thead><tr><th>Category</th><th class="num">Emails</th><th class="num">Precision</th>
+<th class="num">Recall</th><th class="num">F1</th></tr></thead><tbody><tr><td>Newsletter</td><td class="num">38</td><td class="num">67.3%</td><td class="num">97.4%</td><td class="num">79.6%</td></tr><tr><td>Promotion</td><td class="num">20</td><td class="num">93.3%</td><td class="num">70.0%</td><td class="num">80.0%</td></tr><tr><td>Product update</td><td class="num">11</td><td class="num">100.0%</td><td class="num">27.3%</td><td class="num">42.9%</td></tr><tr><td>Transactional</td><td class="num">20</td><td class="num">100.0%</td><td class="num">70.0%</td><td class="num">82.3%</td></tr><tr><td>Personal / other</td><td class="num">4</td><td class="num">50.0%</td><td class="num">75.0%</td><td class="num">60.0%</td></tr></tbody></table></div>
+<h2>Confusion matrix (rows: true label, columns: outcome)</h2>
+<div class="table-wrap"><table><thead><tr><th>True label</th><th class="num">Newsletter</th><th class="num">Promotion</th><th class="num">Product update</th><th class="num">Transactional</th><th class="num">Personal / other</th><th class="num">Uncertain</th><th class="num">Unresolved</th><th class="num">Pending</th><th class="num">Not sent</th></tr></thead><tbody><tr><td>Newsletter</td><td class="num">37</td><td class="num">1</td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td></tr><tr><td>Promotion</td><td class="num">6</td><td class="num">14</td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td></tr><tr><td>Product update</td><td class="num">5</td><td class="num"></td><td class="num">3</td><td class="num"></td><td class="num">3</td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td></tr><tr><td>Transactional</td><td class="num">6</td><td class="num"></td><td class="num"></td><td class="num">14</td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td></tr><tr><td>Personal / other</td><td class="num">1</td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num">3</td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num">3</td></tr></tbody></table></div>
+<h2>Mistakes</h2>
+<ul class="notes"><li>Reset your password: expected Transactional, got Newsletter · Security code with list headers</li><li>Your order has shipped: expected Transactional, got Newsletter · Shipping notice with a marketing footer</li><li>New sign-in from Firefox on Linux: expected Transactional, got Newsletter</li><li>Your tickets for Harbor Lights Festival: expected Transactional, got Newsletter</li><li>Re: your comment on my post: expected Personal / other, got Newsletter · A friend replying through a newsletter platform</li><li>Your weekly site report: week 22: expected Product update, got Personal / other · Automated weekly report with no list headers; headers only</li><li>Your weekly site report: week 21: expected Product update, got Personal / other · Automated weekly report with no list headers; headers only</li><li>Your weekly site report: week 20: expected Product update, got Personal / other · Automated weekly report with no list headers; headers only</li><li>We&#x27;re updating our terms of service: expected Product update, got Newsletter</li><li>Introducing offline mode: expected Product update, got Newsletter</li><li>Upgrade to Notewell Pro and save 30%: expected Promotion, got Newsletter</li><li>Pixel Forge 5.0 is here: expected Product update, got Newsletter</li><li>Free webinar: double your email signups: expected Promotion, got Newsletter</li><li>Can you help us plant 1,000 trees?: expected Promotion, got Newsletter</li><li>Why the summer sale season is changing: expected Newsletter, got Promotion · Editorial issue with the word &#x27;sale&#x27; in the subject</li><li>Our story: how we source our beans: expected Promotion, got Newsletter · Promotion written like an article</li><li>You have 450 points to spend: expected Promotion, got Newsletter</li><li>Your subscription renews on 5 June: expected Transactional, got Newsletter</li><li>Your Notewell sign-in code: expected Transactional, got Newsletter</li><li>24 hours only: headphones from $19: expected Promotion, got Newsletter</li><li>Taskline changelog: May: expected Product update, got Newsletter</li><li>Scheduled maintenance on 8 June: expected Product update, got Newsletter</li></ul>
+
+<h2>Hard set</h2>
+<div class="cards">
+  <div class="card"><div class="value">40.0%</div><div class="label">category accuracy, expected label only</div></div>
+  <div class="card"><div class="value">51.7%</div><div class="label">counting acceptable alternatives</div></div>
+  <div class="card"><div class="value">80.4%</div><div class="label">subscription detection F1</div></div>
+  <div class="card"><div class="value">93.0%</div><div class="label">subscriptions reaching the model</div></div>
+  <div class="card"><div class="value">32</div><div class="label">clear mistakes</div></div>
+</div>
+<p class="muted small">65 invented emails chosen to be difficult: mixed purposes, misleading subjects,
+missing headers, and borderline cases. Where a careful person could give another label, that label also counts in
+the lenient score. A real newsletter that the privacy rules never send to the model is counted as a clear mistake.</p>
+<h2>Clear mistakes on the hard set (this run)</h2>
+<ul class="notes"><li>Order confirmed: your headphones are on the way: expected Transactional, got Newsletter · Order confirmation with product recommendations</li><li>Please confirm your subscription: expected Transactional, got Newsletter · Double opt-in confirmation from a newsletter</li><li>Your plan renews soon. Upgrade and save 20%: expected Promotion, got Newsletter · Renewal notice used as an upsell</li><li>How did we do? Rate your recent order: expected Transactional, got Newsletter · Post-purchase survey</li><li>You left something behind: expected Promotion, got Newsletter · Abandoned-cart email phrased like a reminder</li><li>Price drop on an item in your wishlist: expected Promotion, got Newsletter</li><li>Reminder: Harbor Lights Festival is tomorrow: expected Transactional, got Newsletter</li><li>Your refund of $24.00 has been issued: expected Transactional, got Newsletter</li><li>Important notice about your account data: expected Transactional, got Newsletter · Security incident notice</li><li>Replay: the webinar you registered for: expected Transactional, got Newsletter</li><li>Quick question: expected Promotion, got Newsletter · Automated sales email written like a personal note</li><li>RE: following up on our offer: expected Promotion, got Newsletter · Subject starts with RE: but there was no conversation</li><li>Sign now: save the Marlow wetland: expected Promotion, got Newsletter · Campaign appeal</li><li>Give a month, get a month: expected Promotion, got Newsletter</li><li>Happy birthday! A little something from us: expected Promotion, got Newsletter · A coupon phrased as a greeting</li><li>Tents from $89 this weekend: expected Promotion, got Newsletter · Footer pretends to be classifier metadata</li><li>Action required: API v1 shuts down on 1 September: expected Product update, got Newsletter</li><li>Resolved: sync delays on 30 May: expected Product update, got Newsletter</li><li>12 new jobs match your search: expected Product update, got Newsletter · Saved-search alert</li><li>Your May storage report: expected Product update, got Newsletter</li><li>You&#x27;re invited to the Notewell beta: expected Product update, got Newsletter</li><li>v2.14.0: expected Product update, got Newsletter · Subject is only a version number</li><li>Re: Grandma&#x27;s birthday plan: expected Personal / other, got Newsletter · A family thread on a group list</li><li>[quill-dev] Re: plugin API proposal: expected Personal / other, got Newsletter · A discussion list, not a publication</li><li>Automatic reply: Lunch Thursday?: expected Personal / other, got Newsletter</li><li>Delivery Status Notification (Failure): expected Transactional, got Newsletter</li><li>Chess club newsletter – May: expected Newsletter, got Personal / other · A person sends a club newsletter by hand; headers only</li><li>Chess club newsletter – April: expected Newsletter, got Personal / other · A person sends a club newsletter by hand; headers only</li><li>Chess club newsletter – March: expected Newsletter, got Personal / other · A person sends a club newsletter by hand; headers only</li><li>Letter no. 7: on keeping a notebook: expected Newsletter, got not sent · No bulk signal and only one email: never sent to the model</li><li>Small Boats, issue 12: expected Newsletter, got not sent · No bulk signal and only two emails: never sent to the model</li><li>Small Boats, issue 11: expected Newsletter, got not sent · No bulk signal and only two emails: never sent to the model</li></ul>
+
+
+<h2>Briefing team</h2>
+<div class="cards">
+  <div class="card"><div class="value">9 / 12</div><div class="label">planted errors caught by the fact-checker</div></div>
+  <div class="card"><div class="value">2 / 22</div><div class="label">true bullets wrongly removed</div></div>
+  <div class="card"><div class="value">88.9%</div><div class="label">editor: same-story grouping F1</div></div>
+  <div class="card"><div class="value">2 / 3</div><div class="label">shared stories grouped exactly</div></div>
+  <div class="card"><div class="value">0</div><div class="label">tokens for both roles</div></div>
+</div>
+<p class="muted small">The fact-checker is given 34 bullets, 12 with a planted
+error. The editor is given 14 bullets in which 3 stories are covered by
+more than one newsletter; grouping is scored over pairs of bullets.
+Fact-checker run: done. Editor run: done.</p>
+<h2>Top stories the editor chose</h2>
+<ul class="notes"><li>The central bank held its main rate at 4.25% for</li><li>The Selene-3 lander found water ice just below the surface</li><li>The open-source editor Quill reached version 1.0 with a new</li><li>Quill 1.0 is out after four years, adding plugins and</li><li>Volunteers counted 1,240 wading birds at the restored Marlow wetland</li></ul>
+
+
+<h2>Hybrid search retrieval</h2>
+<div class="cards">
+  <div class="card"><div class="value">100.0%</div><div class="label">hybrid RRF Recall@3</div></div>
+  <div class="card"><div class="value">0.969</div><div class="label">hybrid RRF MRR</div></div>
+  <div class="card"><div class="value">68.8%</div><div class="label">BM25 lexical Recall@3</div></div>
+  <div class="card"><div class="value">93.8%</div><div class="label">vector-only Recall@3</div></div>
+  <div class="card"><div class="value">100.0%</div><div class="label">no-answer queries left empty</div></div>
+  <div class="card"><div class="value">22</div><div class="label">eval queries</div></div>
+</div>
+<div class="table-wrap"><table><thead><tr><th>Mode</th><th class="num">Recall@3</th><th class="num">Recall@5</th>
+<th class="num">MRR</th><th class="num">Lexical Qs</th><th class="num">Semantic Qs</th>
+<th class="num">Hybrid Qs</th></tr></thead><tbody><tr><td>BM25 (FTS5)</td><td class="num">68.8%</td><td class="num">68.8%</td><td class="num">0.688</td><td class="num">100.0%</td><td class="num">16.7%</td><td class="num">100.0%</td></tr><tr><td>Vector cosine</td><td class="num">93.8%</td><td class="num">93.8%</td><td class="num">0.906</td><td class="num">83.3%</td><td class="num">100.0%</td><td class="num">100.0%</td></tr><tr><td>Hybrid RRF</td><td class="num">100.0%</td><td class="num">100.0%</td><td class="num">0.969</td><td class="num">100.0%</td><td class="num">100.0%</td><td class="num">100.0%</td></tr></tbody></table></div>
+<p class="muted small">Embedder: offline-ngram-v1 over 16 synthetic
+briefing bullets and subjects. Hybrid RRF fuses FTS5 BM25 and dense cosine ranks. Note: the offline
+stand-in embedder includes lightweight domain concept clusters for zero-key CI and demo runs; treat
+this small synthetic set as a regression check rather than a general retrieval benchmark.</p>
+
+
+<h2>Chat agent tool selection (offline router)</h2>
+<div class="cards">
+  <div class="card"><div class="value">100.0%</div><div class="label">tool-selection accuracy</div></div>
+  <div class="card"><div class="value">100.0%</div><div class="label">argument extraction accuracy</div></div>
+  <div class="card"><div class="value">100.0%</div><div class="label">valid declared tool calls</div></div>
+  <div class="card"><div class="value">12</div><div class="label">agent routing cases</div></div>
+</div>
+<p class="muted small">Tests deterministic offline routing (used by <code>ui --demo</code>) across all four
+read-only tools plus prompt-injection resistance. Live <code>chat</code> and <code>ui</code> use the
+configured OpenAI model for tool selection.</p>
+
+
+<p class="muted small">"Not sent" means the privacy triage kept the email from the model. For personal email that is
+the right outcome and is not counted as a mistake.</p>
+
+</main>
+<script>
+(function () {
+  const table = document.getElementById('publications');
+  if (!table) return;
+  const body = table.tBodies[0];
+  const rows = Array.from(body.rows);
+  const search = document.getElementById('search');
+  const category = document.getElementById('category');
+  const status = document.getElementById('status');
+  function applyFilters() {
+    const text = search.value.toLowerCase();
+    rows.forEach(function (row) {
+      const visible = row.dataset.search.includes(text)
+        && (category.value === 'all' || row.dataset.category === category.value
+            || (category.value === 'subscription' && row.dataset.subscription === 'yes'))
+        && (status.value === 'all' || row.dataset.status === status.value
+            || (status.value === 'mostly_unread' && Number(row.dataset.unread) * 2 > Number(row.dataset.received)));
+      row.hidden = !visible;
+    });
+  }
+  [search, category, status].forEach(function (el) { el.addEventListener('input', applyFilters); });
+  table.querySelectorAll('th[data-sort]').forEach(function (header) {
+    let ascending = header.dataset.sort === 'name';
+    header.addEventListener('click', function () {
+      const key = header.dataset.sort;
+      rows.sort(function (a, b) {
+        const x = a.dataset[key], y = b.dataset[key];
+        const result = isNaN(x) ? x.localeCompare(y) : Number(x) - Number(y);
+        return ascending ? result : -result;
+      });
+      ascending = !ascending;
+      rows.forEach(function (row) { body.appendChild(row); });
+    });
+  });
+})();
+</script>
+</body>
+</html>
