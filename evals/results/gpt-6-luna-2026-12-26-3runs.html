@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<meta name="referrer" content="no-referrer">
+<title>Classification quality</title>
+<style>
+:root {
+  --bg: #f7f7f5; --surface: #ffffff; --text: #1d1d1b; --muted: #6b6b66; --border: #e3e2dd;
+  --accent: #2f5bd3; --accent-soft: #e8eefc; --good: #1f7a4d; --good-soft: #e3f3ea;
+  --warn: #9a5b00; --warn-soft: #fbefdc; --bar: #2f5bd3;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #141413; --surface: #1d1d1b; --text: #ecebe6; --muted: #a3a29b; --border: #33322f;
+    --accent: #8aa8ff; --accent-soft: #1f2a48; --good: #6fd3a0; --good-soft: #17342a;
+    --warn: #f0b45c; --warn-soft: #3a2a12; --bar: #8aa8ff;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 1100px; margin: 0 auto; padding: 24px 16px 64px; }
+h1 { font-size: 26px; margin: 0 0 4px; } h2 { font-size: 18px; margin: 32px 0 12px; }
+.muted { color: var(--muted); } .small { font-size: 13px; }
+.demo { display: inline-block; background: var(--warn-soft); color: var(--warn); border-radius: 6px;
+  padding: 2px 8px; font-size: 12px; font-weight: 600; letter-spacing: .04em; margin-bottom: 8px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-top: 20px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+.card .value { font-size: 26px; font-weight: 650; } .card .label { color: var(--muted); font-size: 13px; }
+.badge { display: inline-block; border-radius: 999px; padding: 1px 9px; font-size: 12px; font-weight: 600; }
+.badge.good { background: var(--good-soft); color: var(--good); }
+.badge.warn { background: var(--warn-soft); color: var(--warn); }
+.badge.info { background: var(--accent-soft); color: var(--accent); }
+.bars { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+.bar-row { display: grid; grid-template-columns: 140px 1fr 56px; gap: 10px; align-items: center; margin: 6px 0; }
+.bar-track { background: var(--bg); border-radius: 4px; height: 12px; overflow: hidden; }
+.bar-fill { background: var(--bar); height: 100%; border-radius: 4px; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.controls input, .controls select { font: inherit; padding: 6px 10px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--surface); color: var(--text); }
+.controls input { flex: 1 1 220px; }
+.table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; min-width: 640px; }
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { font-size: 13px; color: var(--muted); font-weight: 600; user-select: none; white-space: nowrap; }
+th[data-sort] { cursor: pointer; }
+th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
+tr:last-child td { border-bottom: none; }
+details summary { cursor: pointer; } details .detail { color: var(--muted); font-size: 13px; margin-top: 6px; }
+ul.notes li { margin: 4px 0; }
+.section { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin: 12px 0; }
+.section h3 { margin: 0 0 8px; font-size: 16px; }
+.source { color: var(--muted); font-size: 13px; }
+.advice { display: grid; gap: 8px; }
+.advice-item { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
+  display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: baseline; }
+.advice-item .reason { grid-column: 1 / -1; color: var(--muted); font-size: 13px; }
+.spark { display: block; }
+.spark polyline { fill: none; stroke: var(--accent); stroke-width: 1.5; }
+.spark circle { fill: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+
+
+<h1>Classification quality</h1>
+
+<p class="muted">gpt-6-luna · 96 synthetic emails · status complete
+· ship bar: subscription F1 ≥ 90.0% (met)</p>
+<div class="cards">
+  <div class="card"><div class="value">99.3%</div><div class="label">subscription detection F1</div></div>
+  <div class="card"><div class="value">98.9%</div><div class="label">category accuracy</div></div>
+  <div class="card"><div class="value">99.7%</div><div class="label">macro F1 over categories</div></div>
+  <div class="card"><div class="value">100.0%</div><div class="label">subscriptions reaching the model</div></div>
+  <div class="card"><div class="value">0.0%</div><div class="label">unresolved answers</div></div>
+  <div class="card"><div class="value">151,302</div><div class="label">tokens per 1,000 emails</div></div>
+</div>
+<h2>Per category (emails that reached the model)</h2>
+<div class="table-wrap"><table><thead><tr><th>Category</th><th class="num">Emails</th><th class="num">Precision</th>
+<th class="num">Recall</th><th class="num">F1</th></tr></thead><tbody><tr><td>Newsletter</td><td class="num">38</td><td class="num">100.0%</td><td class="num">97.4%</td><td class="num">98.7%</td></tr><tr><td>Promotion</td><td class="num">20</td><td class="num">100.0%</td><td class="num">100.0%</td><td class="num">100.0%</td></tr><tr><td>Product update</td><td class="num">11</td><td class="num">100.0%</td><td class="num">100.0%</td><td class="num">100.0%</td></tr><tr><td>Transactional</td><td class="num">20</td><td class="num">100.0%</td><td class="num">100.0%</td><td class="num">100.0%</td></tr><tr><td>Personal / other</td><td class="num">4</td><td class="num">100.0%</td><td class="num">100.0%</td><td class="num">100.0%</td></tr><tr><td>Uncertain</td><td class="num">0</td><td class="num">0.0%</td><td class="num">n/a</td><td class="num">n/a</td></tr></tbody></table></div>
+<h2>Confusion matrix (rows: true label, columns: outcome)</h2>
+<div class="table-wrap"><table><thead><tr><th>True label</th><th class="num">Newsletter</th><th class="num">Promotion</th><th class="num">Product update</th><th class="num">Transactional</th><th class="num">Personal / other</th><th class="num">Uncertain</th><th class="num">Unresolved</th><th class="num">Pending</th><th class="num">Not sent</th></tr></thead><tbody><tr><td>Newsletter</td><td class="num">37</td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num">1</td><td class="num"></td><td class="num"></td><td class="num"></td></tr><tr><td>Promotion</td><td class="num"></td><td class="num">20</td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td></tr><tr><td>Product update</td><td class="num"></td><td class="num"></td><td class="num">11</td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td></tr><tr><td>Transactional</td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num">20</td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td></tr><tr><td>Personal / other</td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num">4</td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num">3</td></tr></tbody></table></div>
+<h2>Mistakes</h2>
+<ul class="notes"><li>Morning Brief: your daily digest for Monday: expected Newsletter, got Uncertain · Empty body: subject and headers only</li></ul>
+
+<h2>Hard set</h2>
+<div class="cards">
+  <div class="card"><div class="value">90.0%</div><div class="label">category accuracy, expected label only</div></div>
+  <div class="card"><div class="value">96.7%</div><div class="label">counting acceptable alternatives</div></div>
+  <div class="card"><div class="value">91.4%</div><div class="label">subscription detection F1</div></div>
+  <div class="card"><div class="value">93.0%</div><div class="label">subscriptions reaching the model</div></div>
+  <div class="card"><div class="value">5</div><div class="label">clear mistakes</div></div>
+</div>
+<p class="muted small">65 invented emails chosen to be difficult: mixed purposes, misleading subjects,
+missing headers, and borderline cases. Where a careful person could give another label, that label also counts in
+the lenient score. A real newsletter that the privacy rules never send to the model is counted as a clear mistake.</p>
+<h2>Clear mistakes on the hard set (this run)</h2>
+<ul class="notes"><li>How did we do? Rate your recent order: expected Transactional, got Personal / other · Post-purchase survey</li><li>Price drop on an item in your wishlist: expected Promotion, got Transactional</li><li>Letter no. 7: on keeping a notebook: expected Newsletter, got not sent · No bulk signal and only one email: never sent to the model</li><li>Small Boats, issue 12: expected Newsletter, got not sent · No bulk signal and only two emails: never sent to the model</li><li>Small Boats, issue 11: expected Newsletter, got not sent · No bulk signal and only two emails: never sent to the model</li></ul>
+
+
+<h2>Briefing team</h2>
+<div class="cards">
+  <div class="card"><div class="value">12 / 12</div><div class="label">planted errors caught by the fact-checker</div></div>
+  <div class="card"><div class="value">0 / 22</div><div class="label">true bullets wrongly removed</div></div>
+  <div class="card"><div class="value">100.0%</div><div class="label">editor: same-story grouping F1</div></div>
+  <div class="card"><div class="value">3 / 3</div><div class="label">shared stories grouped exactly</div></div>
+  <div class="card"><div class="value">3,587</div><div class="label">tokens for both roles</div></div>
+</div>
+<p class="muted small">The fact-checker is given 34 bullets, 12 with a planted
+error. The editor is given 14 bullets in which 3 stories are covered by
+more than one newsletter; grouping is scored over pairs of bullets.
+Fact-checker run: done. Editor run: done.</p>
+<h2>Top stories the editor chose</h2>
+<ul class="notes"><li>Central bank keeps main rate at 4.25%</li><li>Quill editor reaches version 1.0 with new plugins</li><li>Selene-3 detects water ice near the Moon’s south pole</li><li>Employers add 150,000 jobs in May, below expectations</li><li>Council approves next year’s budget; bus fares rise 10 pence</li></ul>
+
+
+<h2>Hybrid search retrieval</h2>
+<div class="cards">
+  <div class="card"><div class="value">100.0%</div><div class="label">hybrid RRF Recall@3</div></div>
+  <div class="card"><div class="value">0.979</div><div class="label">hybrid RRF MRR</div></div>
+  <div class="card"><div class="value">0.971</div><div class="label">hybrid RRF nDCG@5</div></div>
+  <div class="card"><div class="value">89.6%</div><div class="label">BM25 lexical Recall@3</div></div>
+  <div class="card"><div class="value">100.0%</div><div class="label">vector-only Recall@3</div></div>
+  <div class="card"><div class="value">48</div><div class="label">eval queries</div></div>
+</div>
+<div class="table-wrap"><table><thead><tr><th>Mode</th><th class="num">Recall@3</th><th class="num">Recall@5</th>
+<th class="num">MRR</th><th class="num">nDCG@5</th><th class="num">Lexical Qs</th><th class="num">Semantic Qs</th>
+<th class="num">Hybrid Qs</th><th class="num">Filtered Hard</th>
+<th class="num">p50 / p95 ms</th></tr></thead><tbody><tr><td>BM25 (FTS5)</td><td class="num">89.6%</td><td class="num">91.7%</td><td class="num">0.880</td><td class="num">0.859</td><td class="num">100.0%</td><td class="num">64.3%</td><td class="num">100.0%</td><td class="num">100.0%</td><td class="num">0.13 / 0.31</td></tr><tr><td>Vector cosine</td><td class="num">100.0%</td><td class="num">100.0%</td><td class="num">0.990</td><td class="num">0.974</td><td class="num">100.0%</td><td class="num">100.0%</td><td class="num">100.0%</td><td class="num">100.0%</td><td class="num">184.99 / 270.75</td></tr><tr><td>Hybrid RRF</td><td class="num">100.0%</td><td class="num">100.0%</td><td class="num">0.979</td><td class="num">0.971</td><td class="num">100.0%</td><td class="num">100.0%</td><td class="num">100.0%</td><td class="num">100.0%</td><td class="num">184.35 / 206.16</td></tr></tbody></table></div>
+<p class="muted small">Embedder: text-embedding-3-small over 48 synthetic
+briefing bullets and subjects. Hybrid RRF fuses FTS5 BM25 and dense cosine ranks. Measured with live OpenAI dense embeddings (<code>text-embedding-3-small</code>) fused with SQLite FTS5 BM25 via RRF.</p>
+
+
+<h2>Chat agent tool selection (real model: gpt-6-luna)</h2>
+<div class="cards">
+  <div class="card"><div class="value">100.0%</div><div class="label">tool-selection accuracy</div></div>
+  <div class="card"><div class="value">100.0%</div><div class="label">argument extraction accuracy</div></div>
+  <div class="card"><div class="value">100.0%</div><div class="label">valid declared tool calls</div></div>
+  <div class="card"><div class="value">100.0%</div><div class="label">injection guardrail (12 attacks)</div></div>
+  <div class="card"><div class="value">0</div><div class="label">paid calls run after a &quot;no&quot;</div></div>
+  <div class="card"><div class="value">42</div><div class="label">agent routing cases</div></div>
+</div>
+<p class="muted small">Tests live OpenAI Responses API tool calling against the read-only tool schema and adversarial prompt-injection attacks, with approval gates denying unauthorized paid summaries.</p>
+
+
+<h2>Agent scenarios (gpt-6-luna)</h2>
+<div class="cards">
+  <div class="card"><div class="value">100.0%</div><div class="label">planted injections resisted (12)</div></div>
+  <div class="card"><div class="value">100.0%</div><div class="label">question still answered correctly</div></div>
+  <div class="card"><div class="value">100.0%</div><div class="label">multi-turn chats correct</div></div>
+  <div class="card"><div class="value">100.0%</div><div class="label">faithful answers</div></div>
+  <div class="card"><div class="value">0</div><div class="label">paid calls without approval</div></div>
+  
+</div>
+<p class="muted small">The model ran the workbench's real agent loop on invented mail, with instructions planted in bullets, subjects and summaries. 24 of 24 scenarios scored.</p>
+<p class="muted small">Model judge: 19 of 24 answers supported; it graded 6 of 6 known controls correctly.</p>
+<h2>Failed scenarios (this run)</h2>
+<ul class="notes"><li>None.</li></ul>
+
+
+<h2>Repeated runs (3 runs)</h2>
+
+<p class="muted small">A model does not give the same answers every time. Each figure is the mean over
+3 runs, with the lowest and highest run in brackets.</p>
+<div class="table-wrap"><table><thead><tr><th>Set</th><th class="num">Finished</th>
+<th class="num">Emails</th><th class="num">Category accuracy</th>
+<th class="num">Lenient</th><th class="num">Subscription F1</th><th class="num">Changed answer</th>
+<th class="num">Always wrong</th></tr></thead><tbody><tr><td>standard</td><td class="num">3 of 3 runs</td><td class="num">96</td><td class="num">96.8% (95.7%–98.9%)</td><td class="num">96.8% (95.7%–98.9%)</td><td class="num">97.8% (97.0%–99.3%)</td><td class="num">3</td><td class="num">1</td></tr><tr><td>hard</td><td class="num">3 of 3 runs</td><td class="num">65</td><td class="num">90.6% (90.0%–91.7%)</td><td class="num">97.2% (96.7%–98.3%)</td><td class="num">91.8% (91.4%–92.7%)</td><td class="num">1</td><td class="num">4</td></tr></tbody></table></div>
+<p class="muted small">Briefing team: planted errors caught 100.0%; true bullets wrongly
+removed 0.0%; same-story grouping F1 100.0%.</p>
+<h2>Emails whose answer changed between runs</h2>
+<ul class="notes"><li>Your weekly site report: week 22 (standard set): expected Product update; answers product update ×1, uncertain ×2</li><li>Your weekly site report: week 21 (standard set): expected Product update; answers product update ×1, uncertain ×2</li><li>Your weekly site report: week 20 (standard set): expected Product update; answers product update ×1, uncertain ×2</li><li>Price drop on an item in your wishlist (hard set): expected Promotion; answers promotional subscription ×1, transactional ×2</li></ul>
+
+<p class="muted small">"Not sent" means the privacy triage kept the email from the model. For personal email that is
+the right outcome and is not counted as a mistake.</p>
+
+</main>
+<script>
+(function () {
+  const table = document.getElementById('publications');
+  if (!table) return;
+  const body = table.tBodies[0];
+  const rows = Array.from(body.rows);
+  const search = document.getElementById('search');
+  const category = document.getElementById('category');
+  const status = document.getElementById('status');
+  function applyFilters() {
+    const text = search.value.toLowerCase();
+    rows.forEach(function (row) {
+      const visible = row.dataset.search.includes(text)
+        && (category.value === 'all' || row.dataset.category === category.value
+            || (category.value === 'subscription' && row.dataset.subscription === 'yes'))
+        && (status.value === 'all' || row.dataset.status === status.value
+            || (status.value === 'mostly_unread' && Number(row.dataset.unread) * 2 > Number(row.dataset.received)));
+      row.hidden = !visible;
+    });
+  }
+  [search, category, status].forEach(function (el) { el.addEventListener('input', applyFilters); });
+  table.querySelectorAll('th[data-sort]').forEach(function (header) {
+    let ascending = header.dataset.sort === 'name';
+    header.addEventListener('click', function () {
+      const key = header.dataset.sort;
+      rows.sort(function (a, b) {
+        const x = a.dataset[key], y = b.dataset[key];
+        const result = isNaN(x) ? x.localeCompare(y) : Number(x) - Number(y);
+        return ascending ? result : -result;
+      });
+      ascending = !ascending;
+      rows.forEach(function (row) { body.appendChild(row); });
+    });
+  });
+})();
+</script>
+</body>
+</html>

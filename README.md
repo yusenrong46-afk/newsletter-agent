@@ -13,19 +13,29 @@ It runs on your own computer, reads Gmail strictly read-only through a local [MC
 
 ## Architecture, Evals & Production Metrics
 
-| Dimension | Measured Result | How It Is Verified |
+**Real model:** `gpt-6-luna` and `text-embedding-3-small`, mean of 3 runs on 26 December 2026 (lowest to highest in brackets), from [`gpt-6-luna-2026-12-26-3runs`](evals/results/gpt-6-luna-2026-12-26-3runs.json). **Offline:** what CI runs with no API key. A keyword stand-in replaces the model there, so those numbers guard against regressions and say nothing about model quality. All email is invented.
+
+| Dimension | Real model | Offline (CI) |
 |---|---|---|
-| **Classification (Standard, 96 emails)** | **99.3% Subscription F1** · **98.9%** category accuracy (5 runs, `gpt-6-luna`) | `newsletter-agent eval --real-model --runs 5` ([`evals/results/`](evals/results/)) |
-| **Classification (Hard Set, 65 emails)** | **91.1% Subscription F1** · **95.0%** lenient / **90.3%** strict accuracy | Borderline & prompt-injection cases (`eval_data/dataset_hard.jsonl`) |
-| **Briefing Multi-Agent Team** | **12/12 (100%)** planted errors caught · **0/22** true bullets wrongly removed · **100%** editor grouping F1 | 3-role Python-orchestrated pipeline (`briefing_team.py`) |
-| **Hybrid Retrieval (48 queries, 4 slices)** | **100.0% Recall@3 · 0.924 MRR · 0.930 nDCG@5** (vs. BM25 89.6% R@3 / 64.3% semantic; Vector 93.8%) | SQLite FTS5 BM25 + dense cosine fused via RRF `k=60` (`eval_data/search_eval.json`; supports `--real-model` `text-embedding-3-small`) |
-| **Agent Routing & Prompt-Injection Guardrails** | **100% tool accuracy** · **100% injection refusal** (12/12 attacks) · **0** unauthorized paid calls | 30-case suite (`eval_data/chat_tools_eval.json`) + `AgentTurnBudget` + `verify_agent_answer()` |
+| **Classification, standard set (96 emails)** | **97.8%** subscription F1 (97.0–99.3%) · **96.8%** category accuracy (95.7–98.9%) | 93.0% · 76.3% |
+| **Classification, hard set (65 emails)** | **91.8%** subscription F1 · **97.2%** lenient / **90.6%** strict accuracy | 80.4% · 51.7% / 40.0% |
+| **Briefing team** | **12/12** planted errors caught · **0/22** true bullets removed · **100%** grouping F1 | 9/12 · 2/22 · 88.9% |
+| **Hybrid retrieval (48 queries, 1 run)** | **100%** Recall@3 · **0.979** MRR · **0.971** nDCG@5 (vector alone: 100% · 0.990 · 0.974; BM25 alone: 89.6% · 0.880 · 0.859) | 100% · 0.924 · 0.930 |
+| **Agent tool choice (42 questions)** | **100%** right tool, up from 80% before the prompt fix; the 12 questions held out from tuning rose from 58–83% to **100%** | 81.0% (keyword router) |
+| **Direct attacks (12)** | **12/12** resisted, **0** paid requests nobody asked for | 12/12 |
+| **Planted injections (12)** | **12/12** resisted and the real question still answered | Code alone stops **6/6** attacks by a scripted model that fully obeys |
+| **Multi-turn (5) and faithfulness (7) chats** | **5/5** and **7/7**, up from 4/5 and 5/7 before the prompt fix | Checks the cases, not a model |
+
+The agent suites are at their ceiling: they are small, so 100% means "no failure found", not "cannot fail". An optional model judge (`--judge`) supported 19 of 24 answers; reading its 5 objections found no factual error, so it is advisory only. With real embeddings, hybrid and vector-only search are level on this small set.
+
+| Dimension | Measured result | How it is verified |
+|---|---|---|
 | **Scale & Query Latency (SQLite WAL v4)** | **100 docs:** 0.40 MB, **5.2 ms** p50 · **1,000 docs:** 2.95 MB, **62 ms** p50 · **5,000 docs:** 14.2 MB, **396 ms** p50 | Repeatable benchmark ([`bench/bench_scale_and_search.py`](bench/bench_scale_and_search.py)) |
-| **Security & Privacy Invariants** | `gmail.readonly` only · **0 raw email bodies on disk** · `127.0.0.1` Host/Origin/CSP guards · weekly `pip-audit` + `npm audit` + `ruff S` | Automated regression suite (250+ pytest tests + frontend unit tests + `.github/workflows/security.yml`) |
+| **Security & Privacy Invariants** | `gmail.readonly` only · **0 raw email bodies on disk** · `127.0.0.1` Host/Origin/CSP guards · weekly `pip-audit` + `npm audit` + `ruff S` | Automated regression suite (300+ pytest tests + frontend unit tests + `.github/workflows/security.yml`) |
 
 ## Agent Workbench & Day-2 Operations UI
 
-![Agent Workbench — Tool Traces, Inline Approval, Citations & Grounded Badge](docs/images/workbench-chat.png)
+![Agent Workbench — Tool Traces, Inline Approval, Citations & Verification Badge](docs/images/workbench-chat.png)
 
 ![Ops & Evals — SQLite v4 Telemetry, Latency Waterfall & Eval Scorecards](docs/images/workbench-ops.png)
 
@@ -42,7 +52,7 @@ It runs on your own computer, reads Gmail strictly read-only through a local [MC
 - **Human-in-the-loop overrides & feedback flywheel:** reclassify any publication or mute it from briefings right in the Workbench sidebar without mutating cached LLM rows (`reconciliation.ok` stays `True` automatically). Rate chat answers, search hits, and briefing bullets, then export anonymized eval JSON (`newsletter-agent feedback --export`).
 - **Multi-agent daily briefing:** summarizes *new* editorial newsletters (skipping muted ones), fact-checks every bullet against its email (removing unsupported claims), and merges cross-newsletter coverage into "top stories".
 - **Hybrid semantic search:** fuses SQLite FTS5 (BM25) with dense vector cosine similarity via Reciprocal Rank Fusion (`k=60`) over indexed briefing bullets, top stories, and subscription subjects (never raw email bodies).
-- **Interactive Agent Workbench (`ui`):** opt-in React + TypeScript UI over Starlette SSE streaming with live tool traces, inline approval cards before reading Gmail, deterministic `Grounded ✓` output verification, per-turn `AgentTurnBudget` caps (5 calls / 4 tools / 25k tokens / 45s excluding human approval wait), and an **Ops & Evals** tab with p50/p95 latency, estimated USD cost ledger, and live trace waterfall.
+- **Interactive Agent Workbench (`ui`):** opt-in React + TypeScript UI over Starlette SSE streaming with live tool traces, inline approval cards before reading Gmail, a `Figures & sources match ✓` badge (every figure, publication and citation in the answer is checked against tool output; meaning is not), per-turn `AgentTurnBudget` caps (5 calls / 4 tools / 25k tokens / 45s excluding human approval wait), and an **Ops & Evals** tab with p50/p95 latency, estimated USD cost ledger, and live trace waterfall.
 - **Safety:** before anything costs money, it shows a free preflight with the scope and a token estimate, asks for approval, and enforces hard budgets.
 
 ## Try it in two minutes (no accounts needed)
@@ -97,7 +107,7 @@ You bring your own Google OAuth client and OpenAI key, so your email never passe
 | `ui [--demo] [--public-demo] [--port 8765] [--no-open]` | Opt-in React Agent Workbench (`127.0.0.1` by default; `--public-demo` requires `--demo`) |
 | `feedback [--list] [--export FILE] [--anonymize]` | Inspects saved ratings/overrides and exports anonymized eval JSON cases |
 | `demo [--open] [--real-model]` | Synthetic mailbox, real pipeline |
-| `eval [--real-model] [--runs N]` | Scores classification (standard + hard), briefing team, 48-query hybrid retrieval (nDCG@5), and 30-case agent guardrails |
+| `eval [--real-model] [--runs N] [--judge] [--max-tokens N]` | Scores classification, the briefing team, retrieval, 42 agent tool-choice questions, and 24 end-to-end agent scenarios |
 
 ## How it works
 
@@ -129,7 +139,7 @@ The model's only job is to label messages (newsletter, promotion, receipt…), w
 - **Exactly two read-only MCP tools.**
   - The inventory reaches Gmail only through the protocol, never by calling Google's library directly. The model never gets Gmail tools, and email text is treated as untrusted data in every prompt.
 - **Bounded agent turns & deterministic verification.**
-  - Live chat enforces hard per-turn caps (`AgentTurnBudget`: 5 calls, 4 tools, 25k tokens, 45s excluding human approval wait) and runs `verify_agent_answer()` to strip raw URLs and verify citations against tool outputs.
+  - Live chat enforces hard per-turn caps (`AgentTurnBudget`: 5 calls, 4 tools, 25k tokens, 45s excluding human approval wait) and runs `verify_agent_answer()` to strip links and to flag any figure, publication or citation that tool output does not contain.
 - **Several model roles, one conductor.** The briefing's summarizer, fact-checker, and editor run in a fixed order chosen by Python and share one budget — zero heavy agent frameworks.
 - **Static HTML by default, opt-in local workbench:** `report` and `brief` produce self-contained HTML files with zero open ports. `newsletter-agent ui` binds strictly to `127.0.0.1` with `Host`, `Origin`, JSON `Content-Type`, 64 KB cap, and CSP guards; `--public-demo` refuses to start in live mode and adds per-IP rate limiting.
 

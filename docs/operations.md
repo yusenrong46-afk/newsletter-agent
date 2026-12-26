@@ -37,6 +37,9 @@ In `--demo --public-demo` mode:
 - Reads `$PORT` (default `8765`) and binds `0.0.0.0`.
 - Enforces same-origin CSRF checks (`Origin` hostname must match request `Host`), `415` JSON, `413` 64 KB cap, CSP, and static path-traversal/symlink guards.
 - Enables a pure-Python per-IP `SlidingWindowRateLimiter` (**30 req/min** on `/api/chat/stream`, **120 req/min** on `/api/*`, returning HTTP `429` + `Retry-After`).
+- Adds caps across all visitors, so many addresses together cannot overload the container, and allows **3** open chat streams per address and **24** in total.
+- Takes the client address from the last `X-Forwarded-For` entry, because a client can write the earlier ones itself. If your host puts the real address in its own header, name it in `NEWSLETTER_AGENT_CLIENT_IP_HEADER`. `render.yaml` sets `cf-connecting-ip`; **confirm on your own service that Render sets this header and overwrites a client-sent copy**, because Render does not document it.
+- Keeps each visitor's overrides and feedback in memory under a random cookie, so visitors never see each other's.
 - Emits single-line structured JSON request and workflow trace logs to `stderr` (never logging query text, email subjects, or credentials).
 
 ---
@@ -49,7 +52,7 @@ Every workflow (`inventory`, `briefing`, `search`, `chat`) writes a privacy-safe
 |---|---|
 | `GET /healthz` | Liveness/readiness probe: `{status, mode, ready, indexed_documents, uptime_seconds}` |
 | `GET /api/traces?limit=50&workflow=chat` | Recent workflow spans plus aggregated `p50_ms`, `p95_ms`, `p50_ttft_ms`, `total_tokens`, `estimated_cost_usd`, `cache_hit_rate`, `error_rate`, `grounded_rate` |
-| `GET /api/evals` | Latest saved local eval JSON (or reference `gpt-6-luna` 5-run scores merged with live retrieval + guardrail regression checks) |
+| `GET /api/evals` | The best saved eval: a real-model result before an offline one, then the newest day, then the most runs. Sections missing from it are filled by offline checks and labelled offline |
 | `GET /api/overrides` / `POST /api/overrides` | Persist deterministic publication category overrides and briefing mutes without mutating cached LLM classifications |
 | `GET /api/feedback` / `POST /api/feedback` | Record thumbs-up/down and failure-mode tags across chat turns, search hits, and briefing bullets |
 | `GET /api/feedback/export?anonymize=1` | Export anonymized eval-ready JSON cases (`newsletter-agent feedback --export out.json`) |
@@ -70,7 +73,9 @@ Every live chat turn in `chat.py` enforces an explicit `AgentTurnBudget`:
 - **Max cumulative tokens:** 25,000
 - **Max active wall-clock time:** 45.0s (**excluding human approval wait time**, so reading an inline approval card never times out a turn)
 
-After generation, `verify_agent_answer()` deterministically strips raw URLs (`remove_links`) and validates that every returned citation matches an actual tool output from that turn.
+After generation, `verify_agent_answer()` deterministically strips links and flags every figure, publication and citation that tool output does not contain. The user's own words do not count as evidence.
+
+Tokens are set aside before each model call, and a call still running at the time limit is stopped. A summary the user approved runs under its own cap (8 calls, 150,000 tokens, 5 minutes) and is always handed over, even if the turn then reaches a limit.
 
 ---
 
@@ -93,9 +98,11 @@ Measured with `uv run python bench/bench_scale_and_search.py --output bench/resu
 
 | Scale (Docs) | SQLite DB Size | Index Throughput | FTS5 BM25 p50 / p95 | Vector Cosine p50 / p95 | Hybrid RRF p50 / p95 | Est. First Scan USD (`gpt-6-luna`) | Est. Cached Rerun USD |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| **100** | 0.40 MB | 1,202 docs/s | 0.40 / 1.07 ms | 4.84 / 5.20 ms | **5.15 / 6.07 ms** | \$0.019 | \$0.001 |
-| **1,000** | 2.95 MB | 1,089 docs/s | 1.13 / 3.77 ms | 58.94 / 63.93 ms | **62.02 / 66.26 ms** | \$0.190 | \$0.009 |
-| **5,000** | 14.18 MB | 613 docs/s | 5.42 / 15.58 ms | 359.02 / 390.53 ms | **395.67 / 465.23 ms** | \$0.949 | \$0.047 |
+| **100** | 0.40 MB | 1,202 docs/s | 0.40 / 1.07 ms | 4.84 / 5.20 ms | **5.15 / 6.07 ms** | \$0.005 | \$0.0002 |
+| **1,000** | 2.95 MB | 1,089 docs/s | 1.13 / 3.77 ms | 58.94 / 63.93 ms | **62.02 / 66.26 ms** | \$0.052 | \$0.003 |
+| **5,000** | 14.18 MB | 613 docs/s | 5.42 / 15.58 ms | 359.02 / 390.53 ms | **395.67 / 465.23 ms** | \$0.260 | \$0.013 |
+
+Dollar figures use \$0.10 per million input tokens and \$0.50 per million output tokens for `gpt-6-luna`, taken from third-party price lists. Check them against OpenAI's own page before budgeting; the token caps do not depend on them.
 
 ### Scaling & Migration Path
 
