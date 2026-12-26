@@ -80,6 +80,7 @@ class InventoryRun:
     unread_observed_at: str | None = None
     preflight: dict | None = None
     report_paths: list[str] = field(default_factory=list)
+    started_monotonic: float = field(default_factory=lambda: __import__("time").perf_counter())
 
     def save_checkpoint(self):
         self.store.save_checkpoint(asdict(self.state))

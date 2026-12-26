@@ -2,10 +2,13 @@ import { createSseParser } from './sse'
 import type {
   AgentEvent,
   BriefingsResponse,
+  EvalsResponse,
+  HealthResponse,
   InventoryResponse,
   SearchMode,
   SearchResponse,
   StatusResponse,
+  TracesResponse,
 } from './types'
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -27,12 +30,26 @@ export function getStatus(): Promise<StatusResponse> {
   return fetchJson<StatusResponse>('/api/status')
 }
 
+export function getHealth(): Promise<HealthResponse> {
+  return fetchJson<HealthResponse>('/healthz')
+}
+
 export function getInventory(): Promise<InventoryResponse> {
   return fetchJson<InventoryResponse>('/api/inventory')
 }
 
 export function getBriefings(): Promise<BriefingsResponse> {
   return fetchJson<BriefingsResponse>('/api/briefings')
+}
+
+export function getTraces(limit = 50, workflow?: string): Promise<TracesResponse> {
+  const qs = new URLSearchParams({ limit: String(limit) })
+  if (workflow) qs.set('workflow', workflow)
+  return fetchJson<TracesResponse>(`/api/traces?${qs.toString()}`)
+}
+
+export function getEvals(refresh = false): Promise<EvalsResponse> {
+  return fetchJson<EvalsResponse>(refresh ? '/api/evals?refresh=1' : '/api/evals')
 }
 
 export function searchIndex(params: {

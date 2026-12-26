@@ -15,10 +15,12 @@ Version 0.1 kept the caches in JSON files. They are imported once, then
 renamed to *.migrated and kept as a backup.
 """
 
+import hashlib
 import json
 import os
 import sqlite3
 import sys
+import uuid
 from collections.abc import Iterator, MutableMapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,7 +29,7 @@ from typing import Any, TextIO
 from . import config
 
 DATABASE_NAME = "newsletter.db"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 LEGACY_JSON_FILES = ("metadata_cache.json", "classification_cache.json", "checkpoint.json",
                      "briefing_checkpoint.json")
 # A checkpoint's listing query reaches one day past its window, so keep two days of margin.
@@ -35,6 +37,7 @@ RETENTION_MARGIN_MS = 2 * 86_400_000
 BUSY_TIMEOUT_SECONDS = 30
 TABLES = ("metadata", "classifications", "kv")
 SEARCH_TABLES = ("search_docs", "search_fts", "search_embeddings")
+OPS_TABLES = ("traces", "user_overrides", "user_feedback")
 IN_USE = "Another newsletter-agent run is using this data. Try again when it finishes."
 
 SCHEMA = """
@@ -82,6 +85,45 @@ CREATE TABLE IF NOT EXISTS search_embeddings (
     PRIMARY KEY (doc_id, model)
 );
 CREATE INDEX IF NOT EXISTS search_embeddings_by_model ON search_embeddings (model);
+CREATE TABLE IF NOT EXISTS traces (
+    trace_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    workflow TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    model TEXT NOT NULL,
+    ttft_ms INTEGER,
+    total_ms INTEGER NOT NULL,
+    approval_wait_ms INTEGER NOT NULL DEFAULT 0,
+    model_calls INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+    cache_hits INTEGER NOT NULL DEFAULT 0,
+    cache_misses INTEGER NOT NULL DEFAULT 0,
+    grounded INTEGER,
+    tools_json TEXT NOT NULL DEFAULT '[]',
+    error_code TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS traces_by_created ON traces (created_at DESC);
+CREATE TABLE IF NOT EXISTS user_overrides (
+    group_key TEXT PRIMARY KEY,
+    category TEXT,
+    muted INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_feedback (
+    feedback_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    rating INTEGER NOT NULL,
+    tag TEXT NOT NULL DEFAULT '',
+    context_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS feedback_by_created ON user_feedback (created_at DESC);
 """
 
 
@@ -208,7 +250,8 @@ class InventoryStore:
             connection.execute("PRAGMA synchronous = FULL")
             tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version < SCHEMA_VERSION or not (set(TABLES) | set(SEARCH_TABLES)) <= tables:
+            required = set(TABLES) | set(SEARCH_TABLES) | set(OPS_TABLES)
+            if version < SCHEMA_VERSION or not required <= tables:
                 self._migrate_schema(connection, version)
         except sqlite3.DatabaseError:
             connection.close()
@@ -377,8 +420,309 @@ class InventoryStore:
                 self._connection.execute(f"DELETE FROM search_fts WHERE doc_id IN ({placeholders})", batch)
                 self._connection.execute(f"DELETE FROM search_embeddings WHERE doc_id IN ({placeholders})", batch)
                 self._connection.execute(f"DELETE FROM search_docs WHERE doc_id IN ({placeholders})", batch)
+        cutoff_iso = datetime.fromtimestamp(max(0, cutoff) / 1000.0, tz=UTC).isoformat(timespec="milliseconds")
+        self._connection.execute("DELETE FROM traces WHERE created_at < ?", (cutoff_iso,))
         self._connection.commit()
         return removed
+
+    # --- Operational traces (v4) -----------------------------------------------------
+
+    def insert_trace(self, trace: dict[str, Any]) -> None:
+        """Persist one privacy-safe operational trace row (never raw email text)."""
+        grounded_raw = trace.get("grounded")
+        grounded_val = None if grounded_raw is None else int(bool(grounded_raw))
+        tools_payload = json.dumps(trace.get("tools") or [], ensure_ascii=False, separators=(",", ":"))
+        self._connection.execute(
+            """
+            INSERT OR REPLACE INTO traces (
+                trace_id, created_at, workflow, mode, status, model, ttft_ms, total_ms,
+                approval_wait_ms, model_calls, input_tokens, output_tokens, total_tokens,
+                estimated_cost_usd, cache_hits, cache_misses, grounded, tools_json, error_code
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(trace.get("trace_id") or f"tr_{uuid.uuid4().hex[:16]}"),
+                str(trace.get("created_at") or datetime.now(UTC).isoformat(timespec="milliseconds")),
+                str(trace.get("workflow", "other"))[:32],
+                str(trace.get("mode", "live"))[:16],
+                str(trace.get("status", "ok"))[:32],
+                str(trace.get("model", ""))[:64],
+                int(trace["ttft_ms"]) if trace.get("ttft_ms") is not None else None,
+                int(trace.get("total_ms", 0) or 0),
+                int(trace.get("approval_wait_ms", 0) or 0),
+                int(trace.get("model_calls", 0) or 0),
+                int(trace.get("input_tokens", 0) or 0),
+                int(trace.get("output_tokens", 0) or 0),
+                int(trace.get("total_tokens", 0) or 0),
+                float(trace.get("estimated_cost_usd", 0.0) or 0.0),
+                int(trace.get("cache_hits", 0) or 0),
+                int(trace.get("cache_misses", 0) or 0),
+                grounded_val,
+                tools_payload,
+                str(trace.get("error_code", ""))[:64],
+            ),
+        )
+        self._connection.commit()
+
+    def list_traces(self, limit: int = 50, workflow: str | None = None) -> list[dict[str, Any]]:
+        capped = min(max(int(limit), 1), 200)
+        if workflow:
+            rows = self._connection.execute(
+                """
+                SELECT trace_id, created_at, workflow, mode, status, model, ttft_ms, total_ms,
+                       approval_wait_ms, model_calls, input_tokens, output_tokens, total_tokens,
+                       estimated_cost_usd, cache_hits, cache_misses, grounded, tools_json, error_code
+                FROM traces
+                WHERE workflow = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (workflow, capped),
+            ).fetchall()
+        else:
+            rows = self._connection.execute(
+                """
+                SELECT trace_id, created_at, workflow, mode, status, model, ttft_ms, total_ms,
+                       approval_wait_ms, model_calls, input_tokens, output_tokens, total_tokens,
+                       estimated_cost_usd, cache_hits, cache_misses, grounded, tools_json, error_code
+                FROM traces
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (capped,),
+            ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                tools = json.loads(row[17] or "[]")
+            except json.JSONDecodeError:
+                tools = []
+            result.append({
+                "trace_id": row[0],
+                "created_at": row[1],
+                "workflow": row[2],
+                "mode": row[3],
+                "status": row[4],
+                "model": row[5],
+                "ttft_ms": row[6],
+                "total_ms": row[7],
+                "approval_wait_ms": row[8],
+                "model_calls": row[9],
+                "input_tokens": row[10],
+                "output_tokens": row[11],
+                "total_tokens": row[12],
+                "estimated_cost_usd": round(float(row[13] or 0.0), 6),
+                "cache_hits": row[14],
+                "cache_misses": row[15],
+                "grounded": None if row[16] is None else bool(row[16]),
+                "tools": tools if isinstance(tools, list) else [],
+                "error_code": row[18],
+            })
+        return result
+
+    # --- Human-in-the-loop overrides (v4) -------------------------------------------
+
+    def list_overrides(self) -> dict[str, dict[str, Any]]:
+        rows = self._connection.execute(
+            "SELECT group_key, category, muted, note, updated_at FROM user_overrides ORDER BY updated_at DESC"
+        ).fetchall()
+        return {
+            row[0]: {
+                "group_key": row[0],
+                "category": row[1],
+                "muted": bool(row[2]),
+                "note": row[3],
+                "updated_at": row[4],
+            }
+            for row in rows
+        }
+
+    def set_override(
+        self,
+        group_key: str,
+        *,
+        category: str | None = None,
+        muted: bool = False,
+        note: str = "",
+    ) -> dict[str, Any] | None:
+        key = group_key.strip()[:240]
+        if not key:
+            raise ValueError("group_key must not be empty.")
+        clean_note = note.strip()[:240]
+        if category is None and not muted and not clean_note:
+            self.delete_override(key)
+            return None
+        updated_at = datetime.now(UTC).isoformat(timespec="seconds")
+        self._connection.execute(
+            """
+            INSERT OR REPLACE INTO user_overrides (group_key, category, muted, note, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (key, category, int(bool(muted)), clean_note, updated_at),
+        )
+        self._connection.commit()
+        return {
+            "group_key": key,
+            "category": category,
+            "muted": bool(muted),
+            "note": clean_note,
+            "updated_at": updated_at,
+        }
+
+    def delete_override(self, group_key: str) -> bool:
+        cursor = self._connection.execute("DELETE FROM user_overrides WHERE group_key = ?", (group_key.strip(),))
+        self._connection.commit()
+        return cursor.rowcount > 0
+
+    # --- User feedback & anonymized eval export (v4) --------------------------------
+
+    VALID_FEEDBACK_TARGETS = frozenset({"chat_turn", "search_hit", "briefing_bullet", "publication"})
+    VALID_FEEDBACK_TAGS = frozenset({
+        "", "helpful", "wrong_category", "unsupported_bullet", "poor_retrieval",
+        "bad_tool_choice", "hallucination", "too_verbose", "missing_citation",
+    })
+
+    @staticmethod
+    def _sanitize_feedback_context(context: dict[str, Any] | None) -> dict[str, Any]:
+        """Keep small non-body metadata fields; strip any key that could hold email body text."""
+        if not isinstance(context, dict):
+            return {}
+        blocked = {"body", "raw_body", "html", "email_body", "content", "snippet_full"}
+        clean: dict[str, Any] = {}
+        for k, v in list(context.items())[:16]:
+            key = str(k).strip()[:48]
+            if not key or key.lower() in blocked:
+                continue
+            if isinstance(v, (bool, int, float)) or v is None:
+                clean[key] = v
+            elif isinstance(v, str):
+                clean[key] = v.strip()[:200]
+            elif isinstance(v, list):
+                clean[key] = [str(item)[:64] for item in v[:8]]
+        return clean
+
+    def add_feedback(
+        self,
+        *,
+        target_type: str,
+        target_id: str,
+        rating: int,
+        tag: str = "",
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if target_type not in self.VALID_FEEDBACK_TARGETS:
+            raise ValueError(f"target_type must be one of: {', '.join(sorted(self.VALID_FEEDBACK_TARGETS))}")
+        tid = target_id.strip()[:160]
+        if not tid:
+            raise ValueError("target_id must not be empty.")
+        if rating not in (1, -1):
+            raise ValueError("rating must be 1 or -1.")
+        clean_tag = tag.strip().lower()[:48]
+        if clean_tag not in self.VALID_FEEDBACK_TAGS:
+            raise ValueError(f"Unsupported feedback tag: {clean_tag}")
+        clean_context = self._sanitize_feedback_context(context)
+        feedback_id = f"fb_{uuid.uuid4().hex[:14]}"
+        created_at = datetime.now(UTC).isoformat(timespec="seconds")
+        self._connection.execute(
+            """
+            INSERT INTO user_feedback (feedback_id, created_at, target_type, target_id, rating, tag, context_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                feedback_id, created_at, target_type, tid, int(rating), clean_tag,
+                json.dumps(clean_context, ensure_ascii=False, separators=(",", ":")),
+            ),
+        )
+        self._connection.commit()
+        return {
+            "feedback_id": feedback_id,
+            "created_at": created_at,
+            "target_type": target_type,
+            "target_id": tid,
+            "rating": int(rating),
+            "tag": clean_tag,
+            "context": clean_context,
+        }
+
+    def list_feedback(self, limit: int = 100) -> list[dict[str, Any]]:
+        capped = min(max(int(limit), 1), 500)
+        rows = self._connection.execute(
+            """
+            SELECT feedback_id, created_at, target_type, target_id, rating, tag, context_json
+            FROM user_feedback
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (capped,),
+        ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                ctx = json.loads(row[6] or "{}")
+            except json.JSONDecodeError:
+                ctx = {}
+            items.append({
+                "feedback_id": row[0],
+                "created_at": row[1],
+                "target_type": row[2],
+                "target_id": row[3],
+                "rating": int(row[4]),
+                "tag": row[5],
+                "context": ctx if isinstance(ctx, dict) else {},
+            })
+        return items
+
+    @staticmethod
+    def _anon_token(value: str, prefix: str = "id") -> str:
+        digest = hashlib.blake2b(value.encode("utf-8"), digest_size=6).hexdigest()
+        return f"{prefix}_{digest}"
+
+    def export_feedback_eval_cases(self, anonymize: bool = True, limit: int = 500) -> dict[str, Any]:
+        """Export user feedback + overrides into an eval-ready JSON payload."""
+        items = self.list_feedback(limit=limit)
+        overrides = self.list_overrides()
+        sensitive_keys = {"publication", "group_key", "sender", "subject", "query", "message_id", "doc_id", "note"}
+        exported_cases: list[dict[str, Any]] = []
+        for item in items:
+            ctx = dict(item["context"])
+            target_id = item["target_id"]
+            if anonymize:
+                target_id = self._anon_token(target_id, "target")
+                for key in list(ctx):
+                    if key.lower() in sensitive_keys and isinstance(ctx[key], str) and ctx[key]:
+                        ctx[key] = self._anon_token(ctx[key], key.lower()[:4])
+            exported_cases.append({
+                "case_id": item["feedback_id"],
+                "created_at": item["created_at"],
+                "target_type": item["target_type"],
+                "target_id": target_id,
+                "rating": item["rating"],
+                "tag": item["tag"],
+                "context": ctx,
+            })
+
+        exported_overrides: list[dict[str, Any]] = []
+        for ov in overrides.values():
+            exported_overrides.append({
+                "group_key": self._anon_token(ov["group_key"], "pub") if anonymize else ov["group_key"],
+                "category": ov["category"],
+                "muted": ov["muted"],
+                "updated_at": ov["updated_at"],
+            })
+
+        return {
+            "schema": "newsletter-agent-feedback-export-v1",
+            "exported_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "anonymized": bool(anonymize),
+            "counts": {
+                "feedback_cases": len(exported_cases),
+                "positive": sum(1 for c in exported_cases if c["rating"] > 0),
+                "negative": sum(1 for c in exported_cases if c["rating"] < 0),
+                "overrides": len(exported_overrides),
+            },
+            "cases": exported_cases,
+            "overrides": exported_overrides,
+        }
 
     # --- Reports ---------------------------------------------------------------------
 

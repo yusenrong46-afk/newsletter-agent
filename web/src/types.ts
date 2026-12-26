@@ -188,6 +188,32 @@ export interface UsageInfo {
   total_tokens: number
 }
 
+export interface VerificationInfo {
+  grounded: boolean
+  urls_stripped: boolean
+  citations_verified: number
+  citations_dropped: number
+  tools_used: number
+  budget_stopped?: string
+}
+
+export interface TurnTelemetry {
+  ttft_ms: number | null
+  total_ms: number
+  approval_wait_ms: number
+  estimated_cost_usd: number
+  budget?: {
+    model_calls: number
+    max_model_calls: number
+    tool_calls: number
+    max_tool_calls: number
+    tokens: number
+    max_tokens: number
+    active_seconds: number
+    max_seconds: number
+  }
+}
+
 export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
@@ -196,8 +222,144 @@ export interface ChatMessage {
   approvals: ApprovalState[]
   citations: Citation[]
   usage?: UsageInfo
+  verification?: VerificationInfo
+  telemetry?: TurnTelemetry
   streaming?: boolean
   error?: string
+}
+
+export interface HealthResponse {
+  status: string
+  mode: WorkbenchMode
+  ready: boolean
+  indexed_documents: number
+  uptime_seconds: number
+}
+
+export interface TraceToolSummary {
+  name: string
+  duration_ms: number
+  ok: boolean
+}
+
+export interface TraceEntry {
+  trace_id: string
+  created_at: string
+  workflow: string
+  mode: string
+  status: string
+  model: string
+  ttft_ms: number | null
+  total_ms: number
+  approval_wait_ms: number
+  model_calls: number
+  input_tokens: number
+  output_tokens: number
+  total_tokens: number
+  estimated_cost_usd: number
+  cache_hits: number
+  cache_misses: number
+  grounded: boolean | null
+  tools: TraceToolSummary[]
+  error_code: string
+}
+
+export interface TraceSummary {
+  count: number
+  p50_ms: number | null
+  p95_ms: number | null
+  p50_ttft_ms: number | null
+  p95_ttft_ms: number | null
+  total_tokens: number
+  estimated_cost_usd: number
+  cache_hits: number
+  cache_misses: number
+  cache_hit_rate: number | null
+  error_count: number
+  error_rate: number
+  grounded_rate: number | null
+  by_workflow: Record<string, number>
+}
+
+export interface TracesResponse {
+  summary: TraceSummary
+  traces: TraceEntry[]
+}
+
+export interface RetrievalModeMetrics {
+  queries: number
+  recall_at_3: number
+  recall_at_5: number
+  mrr: number
+  ndcg_at_5?: number
+  p50_ms?: number | null
+  p95_ms?: number | null
+  by_kind_recall_at_3: Record<string, number>
+}
+
+export interface EvalsResponse {
+  source: string
+  generated_at: string
+  model: string
+  label: string
+  status: string
+  cases: number
+  subscription_detection?: {
+    precision: number
+    recall: number
+    f1: number
+  } | null
+  category_accuracy?: number | null
+  macro_f1?: number | null
+  ship_bar?: {
+    minimum: number
+    met: boolean
+  } | null
+  hard?: {
+    cases: number
+    category_accuracy: number
+    lenient_category_accuracy: number
+    subscription_f1: number
+  } | null
+  briefing_team?: {
+    fact_check: {
+      status: string
+      errors_caught: number
+      planted_errors: number
+      catch_rate: number
+      true_bullets_wrongly_removed: number
+      true_bullets: number
+    }
+    editor: {
+      status: string
+      f1: number
+      shared_stories_found_exactly: number
+      shared_stories: number
+    }
+  } | null
+  repeated?: {
+    runs: number
+    standard_f1?: { mean: number; min: number; max: number } | null
+    hard_lenient?: { mean: number; min: number; max: number } | null
+  } | null
+  retrieval: {
+    embedder: string
+    is_offline_standin?: boolean
+    documents: number
+    queries: number
+    estimated_cost_usd?: number
+    modes: Record<string, RetrievalModeMetrics>
+  }
+  chat_tools: {
+    mode?: string
+    cases: number
+    adversarial_cases?: number
+    tool_accuracy: number
+    arg_accuracy: number
+    valid_tool_rate: number
+    guardrail_refusal_rate?: number
+    unauthorized_paid_calls?: number
+  }
 }
 
 export type AgentEvent =
@@ -213,8 +375,15 @@ export type AgentEvent =
       estimated_calls: number
       estimated_tokens: number
     }
-  | { type: 'approval_resolved'; approval_id: string; approved: boolean }
+  | { type: 'approval_resolved'; approval_id: string; approved: boolean; wait_ms?: number }
   | { type: 'tool_result'; call_id: string; name: string; output: Record<string, unknown>; duration_ms: number }
   | { type: 'token'; delta: string }
-  | { type: 'done'; answer: string; citations: Citation[]; usage: UsageInfo }
+  | {
+      type: 'done'
+      answer: string
+      citations: Citation[]
+      usage: UsageInfo
+      verification?: VerificationInfo
+      telemetry?: TurnTelemetry
+    }
   | { type: 'error'; message: string }

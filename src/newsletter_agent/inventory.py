@@ -6,11 +6,13 @@
 
 import asyncio
 import sys
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 
 from . import config
 from .classify import (
+    MODEL,
     ModelClient,
     build_preflight,
     classify_pending,
@@ -31,6 +33,7 @@ from .scan import (
     triage_messages,
 )
 from .store import InventoryStore
+from .telemetry import TraceRecord, log_json_event
 
 
 def finish_run(run: InventoryRun, demo: bool = False) -> dict:
@@ -46,6 +49,37 @@ def finish_run(run: InventoryRun, demo: bool = False) -> dict:
     if run.listing_complete:
         # Only a complete listing shows the full picture; never prune after a partial one.
         run.store.prune(run.state.window_end_ms, config.load_config()["retention_days"])
+
+    total_ms = int((time.perf_counter() - run.started_monotonic) * 1000)
+    run_status = str(report["run"]["status"])
+    trace_status = (
+        "ok" if run_status in ("complete", "preflight")
+        else ("declined" if run_status == "awaiting_approval"
+              else ("budget_stopped" if run.budget_exhausted
+                    else ("cancelled" if run.interrupted else "error")))
+    )
+    usage = report.get("usage", {})
+    trace = TraceRecord(
+        workflow="inventory",
+        mode="demo" if demo else "live",
+        status=trace_status,
+        model="offline-demo" if demo else MODEL,
+        total_ms=total_ms,
+        model_calls=int(run.model_calls_this_run),
+        input_tokens=int(usage.get("input_tokens", 0) or 0),
+        output_tokens=int(usage.get("output_tokens", 0) or 0),
+        total_tokens=int(run.tokens_this_run),
+        cache_hits=int(run.metadata_from_cache + run.classified_from_cache),
+        cache_misses=int(run.metadata_fetched + run.classified_now),
+        grounded=bool(report.get("reconciliation", {}).get("ok", True)),
+        tools=[{"name": "gmail_scan_and_classify", "duration_ms": total_ms, "ok": trace_status == "ok"}],
+        error_code=str(run.failures[0].get("error", "")) if run.failures else "",
+    )
+    trace_dict = trace.to_dict()
+    run.store.insert_trace(trace_dict)
+    log_json_event("workflow_trace", workflow="inventory", status=trace_status, total_ms=total_ms,
+                   tokens=trace.total_tokens, cost_usd=trace_dict["estimated_cost_usd"])
+
     if run.options.quiet:
         return report
     text = render_report(report)

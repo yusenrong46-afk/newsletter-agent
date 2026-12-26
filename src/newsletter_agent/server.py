@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+import time
 import uuid
 import webbrowser
 from collections.abc import AsyncIterator, Callable
@@ -45,6 +46,7 @@ from .inventory import run_inventory
 from .scan import InventoryOptions
 from .search import HybridSearchIndex, SearchMode, resolve_query_embedder, sync_saved_artifacts_to_index
 from .store import InventoryStore, list_briefing_paths, load_latest_briefing, load_latest_report
+from .telemetry import TraceRecord, log_json_event, sanitize_tool_trace_summary, summarize_trace_rows
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -159,6 +161,8 @@ class WorkbenchState:
         self.sessions: dict[str, list[dict[str, Any]]] = {}
         self.active_sessions: set[str] = set()
         self.pending_approvals: dict[str, asyncio.Future[bool]] = {}
+        self.started_at: float = time.monotonic()
+        self._eval_snapshot: dict[str, Any] | None = None
         self._ready = False
 
     async def startup(self) -> None:
@@ -315,6 +319,114 @@ class WorkbenchState:
         future.set_result(bool(approved))
         return True
 
+    def record_trace(self, trace: TraceRecord) -> None:
+        if self.store is None:
+            return
+        payload = trace.to_dict()
+        self.store.insert_trace(payload)
+        log_json_event(
+            "workflow_trace",
+            workflow=payload["workflow"],
+            mode=payload["mode"],
+            status=payload["status"],
+            total_ms=payload["total_ms"],
+            tokens=payload["total_tokens"],
+            cost_usd=payload["estimated_cost_usd"],
+        )
+
+    @staticmethod
+    def _find_bundled_reference_eval() -> Path | None:
+        # Locate checked-in real-model reference eval when running from a source checkout.
+        here = Path(__file__).resolve()
+        for parent in here.parents[:4]:
+            candidate_dir = parent / "evals" / "results"
+            if candidate_dir.is_dir():
+                matches = sorted(candidate_dir.glob("*.json"))
+                if matches:
+                    return matches[-1]
+        return None
+
+    def load_eval_snapshot(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Return newest saved eval JSON (enriched with retrieval + guardrail metrics if missing)."""
+        if self._eval_snapshot is not None and not refresh:
+            return self._eval_snapshot
+
+        from .evaluate import run_chat_tool_eval, run_retrieval_eval
+
+        source = "computed_offline"
+        data: dict[str, Any] = {}
+
+        if self.mode == "live":
+            evals_dir = config.private_dir("evals")
+            saved_files = (
+                sorted(evals_dir.glob("*.json"), key=lambda p: p.stat().st_mtime)
+                if evals_dir.is_dir() else []
+            )
+            if saved_files:
+                try:
+                    data = json.loads(saved_files[-1].read_text(encoding="utf-8"))
+                    source = f"local:{saved_files[-1].name}"
+                except (OSError, json.JSONDecodeError):
+                    data = {}
+
+        if not data:
+            ref_path = self._find_bundled_reference_eval()
+            if ref_path is not None:
+                try:
+                    data = json.loads(ref_path.read_text(encoding="utf-8"))
+                    source = f"reference:{ref_path.name}"
+                except (OSError, json.JSONDecodeError):
+                    data = {}
+
+        if "retrieval" not in data:
+            data["retrieval"] = run_retrieval_eval()
+        if "chat_tools" not in data:
+            data["chat_tools"] = run_chat_tool_eval()
+
+        # Trim heavy per-case detail lists so /api/evals stays compact and fast.
+        compact_retrieval = dict(data["retrieval"])
+        if "modes" in compact_retrieval:
+            compact_retrieval["modes"] = {
+                mode_name: {k: v for k, v in metrics.items() if k != "details"}
+                for mode_name, metrics in compact_retrieval["modes"].items()
+            }
+        compact_chat = {k: v for k, v in data["chat_tools"].items() if k != "results"}
+
+        snapshot = {
+            "source": source,
+            "generated_at": data.get("generated_at") or datetime.now(UTC).isoformat(timespec="seconds"),
+            "model": data.get("model", "offline"),
+            "label": data.get("label", "offline"),
+            "status": data.get("status", "complete"),
+            "cases": data.get("cases", 0),
+            "subscription_detection": data.get("subscription_detection"),
+            "category_accuracy": data.get("category_accuracy"),
+            "macro_f1": data.get("macro_f1"),
+            "ship_bar": data.get("ship_bar"),
+            "hard": (
+                {
+                    "cases": data["hard"].get("cases"),
+                    "category_accuracy": data["hard"].get("category_accuracy"),
+                    "lenient_category_accuracy": data["hard"].get("lenient_category_accuracy"),
+                    "subscription_f1": data["hard"].get("subscription_detection", {}).get("f1"),
+                }
+                if isinstance(data.get("hard"), dict) else None
+            ),
+            "briefing_team": data.get("briefing_team"),
+            "repeated": (
+                {
+                    "runs": data["repeated"].get("runs"),
+                    "standard_f1": data["repeated"].get("sets", {}).get("standard", {}).get("subscription_f1"),
+                    "hard_lenient": data["repeated"].get("sets", {}).get("hard", {}).get("lenient_category_accuracy"),
+                }
+                if isinstance(data.get("repeated"), dict) else None
+            ),
+            "retrieval": compact_retrieval,
+            "chat_tools": compact_chat,
+        }
+        self._eval_snapshot = snapshot
+        return snapshot
+
 
 def _placeholder_html(mode: str) -> str:
     return f"""<!doctype html>
@@ -408,6 +520,7 @@ def create_app(
         if len(query) > MAX_QUERY_CHARS:
             return JSONResponse({"error": f"q exceeds {MAX_QUERY_CHARS} characters."}, status_code=400)
 
+        started = time.perf_counter()
         ref_ms = int(wb.now.timestamp() * 1000) if wb.now is not None else None
         active_embedder = resolve_query_embedder(wb.search_index, allow_remote=(wb.mode == "live"))
         hits = wb.search_index.search(
@@ -419,6 +532,15 @@ def create_app(
             limit=limit,
             now_ms=ref_ms,
         )
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        wb.record_trace(TraceRecord(
+            workflow="search",
+            mode=wb.mode,
+            status="ok",
+            model=active_embedder.model_name,
+            total_ms=elapsed_ms,
+            tools=[{"name": f"search:{search_mode}", "duration_ms": elapsed_ms, "ok": True}],
+        ))
         return JSONResponse({
             "query": query,
             "mode": search_mode,
@@ -427,6 +549,35 @@ def create_app(
             "total_results": len(hits),
             "results": [hit.to_dict() for hit in hits],
         })
+
+    async def api_healthz(_request: Request) -> JSONResponse:
+        doc_count = wb.search_index.count_documents() if wb.search_index else 0
+        return JSONResponse({
+            "status": "ok" if wb._ready else "starting",
+            "mode": wb.mode,
+            "ready": wb._ready,
+            "indexed_documents": doc_count,
+            "uptime_seconds": round(max(0.0, time.monotonic() - wb.started_at), 1),
+        })
+
+    async def api_traces(request: Request) -> JSONResponse:
+        raw_limit = request.query_params.get("limit", "50").strip()
+        workflow = request.query_params.get("workflow", "").strip() or None
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            return JSONResponse({"error": "limit must be an integer."}, status_code=400)
+        limit = min(max(limit, 1), 200)
+        traces = wb.store.list_traces(limit=limit, workflow=workflow) if wb.store else []
+        return JSONResponse({
+            "summary": summarize_trace_rows(traces),
+            "traces": traces,
+        })
+
+    async def api_evals(request: Request) -> JSONResponse:
+        refresh = request.query_params.get("refresh", "").strip() in ("1", "true", "yes")
+        snapshot = await asyncio.to_thread(wb.load_eval_snapshot, refresh=refresh)
+        return JSONResponse(snapshot)
 
     async def read_body(request: Request) -> tuple[Any, JSONResponse | None]:
         try:
@@ -459,6 +610,12 @@ def create_app(
                 yield _sse_frame("error", {"message": "A response is already streaming for this session."})
                 return
             wb.active_sessions.add(session_id)
+            turn_started = time.perf_counter()
+            tool_summaries: list[dict[str, Any]] = []
+            last_done: dict[str, Any] | None = None
+            trace_status = "ok"
+            error_code = ""
+            declined_approval = False
             try:
                 yield _sse_frame("session", {"session_id": session_id, "mode": wb.mode})
                 if wb.mode == "demo":
@@ -475,6 +632,8 @@ def create_app(
                     try:
                         client = wb.make_openai_client()
                     except (ValueError, OSError) as error:
+                        trace_status = "error"
+                        error_code = type(error).__name__
                         yield _sse_frame("error", {"message": f"OpenAI API key is not configured: {error}"})
                         return
                     stream = stream_agent_turn(
@@ -489,13 +648,58 @@ def create_app(
                     )
 
                 async for event in stream:
-                    yield _sse_frame(str(event.get("type", "message")), event)
+                    ev_type = str(event.get("type", "message"))
+                    if ev_type == "tool_result":
+                        out = event.get("output")
+                        tool_summaries.append({
+                            "name": str(event.get("name", "")),
+                            "duration_ms": int(event.get("duration_ms", 0) or 0),
+                            "ok": not (isinstance(out, dict) and "error" in out),
+                        })
+                    elif ev_type == "approval_resolved" and not event.get("approved"):
+                        declined_approval = True
+                    elif ev_type == "done":
+                        last_done = event
+                    elif ev_type == "error":
+                        trace_status = "error"
+                        error_code = "stream_error"
+                    yield _sse_frame(ev_type, event)
             except asyncio.CancelledError:
+                trace_status = "cancelled"
                 raise
             except Exception as error:  # noqa: BLE001
+                trace_status = "error"
+                error_code = type(error).__name__
                 yield _sse_frame("error", {"message": f"Agent stream failed: {type(error).__name__}"})
             finally:
                 wb.active_sessions.discard(session_id)
+                total_ms = int((time.perf_counter() - turn_started) * 1000)
+                usage = (last_done or {}).get("usage") or {}
+                telemetry_data = (last_done or {}).get("telemetry") or {}
+                verification = (last_done or {}).get("verification") or {}
+                if trace_status == "ok":
+                    if verification.get("budget_stopped"):
+                        trace_status = "budget_stopped"
+                        error_code = str(verification["budget_stopped"])
+                    elif declined_approval:
+                        trace_status = "declined"
+                wb.record_trace(TraceRecord(
+                    workflow="chat",
+                    mode=wb.mode,
+                    status=trace_status,
+                    model="offline-demo-agent" if wb.mode == "demo" else config.MODEL,
+                    ttft_ms=telemetry_data.get("ttft_ms"),
+                    total_ms=int(telemetry_data.get("total_ms", total_ms) or total_ms),
+                    approval_wait_ms=int(telemetry_data.get("approval_wait_ms", 0) or 0),
+                    model_calls=int(usage.get("model_calls", 0) or 0),
+                    input_tokens=int(usage.get("input_tokens", 0) or 0),
+                    output_tokens=int(usage.get("output_tokens", 0) or 0),
+                    total_tokens=int(usage.get("total_tokens", 0) or 0),
+                    estimated_cost_usd=telemetry_data.get("estimated_cost_usd"),
+                    grounded=verification.get("grounded") if verification else None,
+                    tools=sanitize_tool_trace_summary(tool_summaries),
+                    error_code=error_code,
+                ))
 
         return StreamingResponse(
             event_stream(),
@@ -549,10 +753,13 @@ def create_app(
         return FileResponse(index_html)
 
     routes = [
+        Route("/healthz", api_healthz, methods=["GET"]),
         Route("/api/status", api_status, methods=["GET"]),
         Route("/api/inventory", api_inventory, methods=["GET"]),
         Route("/api/briefings", api_briefings, methods=["GET"]),
         Route("/api/search", api_search, methods=["GET"]),
+        Route("/api/traces", api_traces, methods=["GET"]),
+        Route("/api/evals", api_evals, methods=["GET"]),
         Route("/api/chat/stream", api_chat_stream, methods=["POST"]),
         Route("/api/chat/approve", api_chat_approve, methods=["POST"]),
         Route("/api/chat/reset", api_chat_reset, methods=["POST"]),

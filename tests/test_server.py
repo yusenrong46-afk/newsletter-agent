@@ -444,3 +444,48 @@ def test_spa_serving_and_path_traversal_guard(tmp_path):
         symlink_attempt = client.get("/leak.txt")
         assert symlink_attempt.status_code == 200 and "TOP SECRET" not in symlink_attempt.text
 
+
+def test_healthz_traces_and_evals_endpoints_record_workflow_telemetry():
+    app = create_app(mode="demo", now=FIXED_NOW)
+    with TestClient(app, base_url=LOCAL_URL) as client:
+        health = client.get("/healthz")
+        assert health.status_code == 200
+        hdata = health.json()
+        assert hdata["status"] == "ok" and hdata["ready"] is True and hdata["indexed_documents"] > 0
+
+        # Startup already recorded inventory + briefing traces; trigger search and chat traces too.
+        secret_sentinel = "SENSITIVE_QUERY_SENTINEL_NEVER_IN_TRACES"
+        assert client.get(f"/api/search?q={secret_sentinel}&mode=hybrid").status_code == 200
+        stream_resp = client.post(
+            "/api/chat/stream",
+            json={"message": f"Overview please {secret_sentinel}", "session_id": "ops-s1"},
+        )
+        assert stream_resp.status_code == 200
+        events = parse_sse(stream_resp.text)
+        done = next(p for name, p in events if name == "done")
+        assert done["verification"]["grounded"] is True
+        assert "total_ms" in done["telemetry"]
+
+        traces_resp = client.get("/api/traces?limit=25")
+        assert traces_resp.status_code == 200
+        tdata = traces_resp.json()
+        workflows = {row["workflow"] for row in tdata["traces"]}
+        assert {"inventory", "briefing", "search", "chat"} <= workflows
+        assert tdata["summary"]["count"] >= 4
+        assert tdata["summary"]["p50_ms"] is not None
+        # Privacy check: user query / body text must never leak into stored trace rows.
+        assert secret_sentinel not in json.dumps(tdata)
+
+        chat_only = client.get("/api/traces?workflow=chat")
+        assert chat_only.status_code == 200
+        assert all(row["workflow"] == "chat" for row in chat_only.json()["traces"])
+
+        evals_resp = client.get("/api/evals")
+        assert evals_resp.status_code == 200
+        edata = evals_resp.json()
+        assert edata["retrieval"]["queries"] >= 48
+        assert edata["retrieval"]["modes"]["hybrid"]["ndcg_at_5"] >= 0.90
+        assert edata["chat_tools"]["cases"] >= 30
+        assert edata["chat_tools"]["guardrail_refusal_rate"] == 1.0
+
+

@@ -1,7 +1,8 @@
-import { Bot, Loader2, Moon, PanelLeft, Search, Shield, Sun } from 'lucide-react'
+import { Activity, Bot, Loader2, Moon, PanelLeft, Search, Shield, Sun } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getBriefings, getInventory, getStatus, resetSession, streamChat, submitApproval } from './api'
 import { ChatPanel } from './components/ChatPanel'
+import { OpsPanel } from './components/OpsPanel'
 import { SearchPanel } from './components/SearchPanel'
 import { Sidebar } from './components/Sidebar'
 import type {
@@ -14,7 +15,7 @@ import type {
   StatusResponse,
 } from './types'
 
-type ActiveView = 'chat' | 'search'
+type ActiveView = 'chat' | 'search' | 'ops'
 
 function makeSessionId(): string {
   return `sess_${Math.random().toString(36).slice(2, 10)}`
@@ -182,6 +183,8 @@ export function App() {
                 content: msg.content || event.answer,
                 citations: event.citations || [],
                 usage: event.usage,
+                verification: event.verification,
+                telemetry: event.telemetry,
                 streaming: false,
               }
             case 'error':
@@ -339,6 +342,15 @@ export function App() {
             <Search size={15} />
             <span>Hybrid Search</span>
           </button>
+          <button
+            id="nav-ops-btn"
+            type="button"
+            className={`view-btn ${activeView === 'ops' ? 'active' : ''}`}
+            onClick={() => setActiveView('ops')}
+          >
+            <Activity size={15} />
+            <span>Ops &amp; Evals</span>
+          </button>
         </nav>
 
         <div className="header-right">
@@ -382,7 +394,7 @@ export function App() {
               onApprove={(id, ok) => void handleApprove(id, ok)}
               onCitationClick={handleCitationClick}
             />
-          ) : (
+          ) : activeView === 'search' ? (
             <SearchPanel
               publications={publicationNames}
               query={searchQuery}
@@ -391,6 +403,8 @@ export function App() {
               onPublicationChange={setSearchPub}
               onAskAboutHit={handleAskAboutHit}
             />
+          ) : (
+            <OpsPanel />
           )}
         </div>
       </main>

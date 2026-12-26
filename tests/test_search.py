@@ -252,7 +252,9 @@ def test_schema_v1_migrates_cleanly_to_v3_without_losing_data(tmp_path):
     store = InventoryStore(directory)
     try:
         assert "m1" in store.metadata
-        assert store.connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert store.connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        tables = {row[0] for row in store.connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert {"traces", "user_overrides", "user_feedback"} <= tables
         index = HybridSearchIndex(store)
         assert index.upsert_documents(sample_docs()[:1], embedder=OfflineEmbedder()) == 1
         assert index.count_documents() == 1
@@ -260,7 +262,7 @@ def test_schema_v1_migrates_cleanly_to_v3_without_losing_data(tmp_path):
         store.close()
 
 
-def test_schema_v2_migrates_embeddings_pk_to_v3_preserving_vectors(tmp_path):
+def test_schema_v2_migrates_embeddings_pk_to_v4_preserving_vectors(tmp_path):
     directory = tmp_path / "inventory"
     directory.mkdir()
     db_path = directory / DATABASE_NAME
@@ -290,7 +292,7 @@ def test_schema_v2_migrates_embeddings_pk_to_v3_preserving_vectors(tmp_path):
 
     store = InventoryStore(directory)
     try:
-        assert store.connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert store.connection.execute("PRAGMA user_version").fetchone()[0] == 4
         pk_cols = {
             row[1]
             for row in store.connection.execute("PRAGMA table_info(search_embeddings)")
@@ -306,6 +308,68 @@ def test_schema_v2_migrates_embeddings_pk_to_v3_preserving_vectors(tmp_path):
             "offline-ngram-v1": 1,
             "text-embedding-3-small": 1,
         }
+    finally:
+        store.close()
+
+
+def test_schema_v3_migrates_to_v4_and_prunes_old_traces(tmp_path):
+    from newsletter_agent.telemetry import TraceRecord, summarize_trace_rows
+
+    directory = tmp_path / "inventory"
+    directory.mkdir()
+    db_path = directory / DATABASE_NAME
+    conn = sqlite3.connect(db_path)
+    conn.executescript("""
+        CREATE TABLE metadata (id TEXT PRIMARY KEY, internal_date INTEGER NOT NULL, record TEXT NOT NULL);
+        CREATE TABLE classifications (key TEXT PRIMARY KEY, message_id TEXT NOT NULL, result TEXT NOT NULL);
+        CREATE TABLE kv (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE search_docs (
+            doc_id TEXT PRIMARY KEY, doc_type TEXT NOT NULL, message_id TEXT NOT NULL,
+            publication TEXT NOT NULL, subject TEXT NOT NULL, text TEXT NOT NULL,
+            received TEXT NOT NULL, internal_date INTEGER NOT NULL, briefing_date TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE search_fts USING fts5(doc_id UNINDEXED, publication, subject, text);
+        CREATE TABLE search_embeddings (
+            doc_id TEXT NOT NULL, model TEXT NOT NULL, dims INTEGER NOT NULL, vector BLOB NOT NULL,
+            PRIMARY KEY (doc_id, model)
+        );
+        PRAGMA user_version = 3;
+    """)
+    conn.execute("INSERT INTO metadata VALUES ('m3', 2000, '{\"id\": \"m3\", \"internal_date\": 2000}')")
+    conn.commit()
+    conn.close()
+
+    store = InventoryStore(directory)
+    try:
+        assert store.connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert "m3" in store.metadata
+
+        old_trace = TraceRecord(
+            trace_id="tr_old",
+            created_at="2020-01-01T00:00:00.000+00:00",
+            workflow="chat", mode="live", status="ok", model="gpt-6-luna",
+            ttft_ms=120, total_ms=450, input_tokens=500, output_tokens=100, total_tokens=600,
+            grounded=True, tools=[{"name": "search_briefings", "duration_ms": 15, "ok": True}],
+        )
+        new_trace = TraceRecord(
+            trace_id="tr_new",
+            created_at="2026-11-05T12:00:00.000+00:00",
+            workflow="search", mode="live", status="ok", model="offline-ngram-v1",
+            total_ms=12, grounded=None, tools=[{"name": "search:hybrid", "duration_ms": 12, "ok": True}],
+        )
+        store.insert_trace(old_trace.to_dict())
+        store.insert_trace(new_trace.to_dict())
+
+        listed = store.list_traces(limit=10)
+        assert [t["trace_id"] for t in listed] == ["tr_new", "tr_old"]
+        summary = summarize_trace_rows(listed)
+        assert summary["count"] == 2 and summary["total_tokens"] == 600 and summary["estimated_cost_usd"] > 0.0
+        assert summary["grounded_rate"] == 1.0
+
+        # Prune older than 30 days from NOW_MS (2026-11-06) removes tr_old but keeps tr_new
+        store.prune(NOW_MS, retention_days=30)
+        remaining = store.list_traces(limit=10)
+        assert [t["trace_id"] for t in remaining] == ["tr_new"]
     finally:
         store.close()
 

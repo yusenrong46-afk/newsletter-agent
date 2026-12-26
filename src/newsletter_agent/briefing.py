@@ -14,6 +14,7 @@ import json
 import math
 import subprocess
 import sys
+import time
 import webbrowser
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -38,6 +39,7 @@ from .html_report import page
 from .inventory import run_inventory
 from .scan import InventoryOptions, progress, utc_iso
 from .store import InventoryStore
+from .telemetry import TraceRecord, log_json_event
 
 BRIEFING_PROMPT_VERSION = "1"
 SUMMARY_CHARS = 6000
@@ -412,6 +414,7 @@ async def run_briefing(gmail, store: InventoryStore, settings: dict, directory: 
 
     remember=False (the demo) always covers the last 24 hours and saves no state.
     """
+    started = time.perf_counter()
     moment = now or datetime.now(UTC)
     state = load_state(directory) if remember else {}
     start, window_note = briefing_window_start(state, moment)
@@ -463,6 +466,35 @@ async def run_briefing(gmail, store: InventoryStore, settings: dict, directory: 
     if remember and briefing_succeeded(briefing):
         config.write_private_file(directory / "briefing_state.json",
                                   json.dumps({"last_success_end_ms": window[1]}))
+
+    total_ms = int((time.perf_counter() - started) * 1000)
+    role_usages = [briefing["usage"].get(r, {}) for r in ("summaries", "fact_check", "editor")]
+    trace_status = (
+        "ok" if briefing_succeeded(briefing)
+        else ("declined" if any(item["reason"] == "not approved" for item in briefing["not_summarized"])
+              else ("budget_stopped" if briefing["budget_exhausted"] else "error"))
+    )
+    trace = TraceRecord(
+        workflow="briefing",
+        mode="demo" if demo else "live",
+        status=trace_status,
+        model="offline-demo" if demo else MODEL,
+        total_ms=total_ms,
+        model_calls=sum(int(u.get("model_calls", 0) or 0) for u in role_usages),
+        input_tokens=sum(int(u.get("input_tokens", 0) or 0) for u in role_usages),
+        output_tokens=sum(int(u.get("output_tokens", 0) or 0) for u in role_usages),
+        total_tokens=sum(int(u.get("total_tokens", 0) or 0) for u in role_usages),
+        grounded=briefing.get("team", {}).get("fact_check") == "done",
+        tools=[
+            {"name": "summarize_issues", "duration_ms": total_ms, "ok": not briefing["failure"]},
+            {"name": f"fact_check:{briefing.get('team', {}).get('fact_check', 'off')}", "duration_ms": 0, "ok": True},
+        ],
+        error_code="briefing_failure" if briefing["failure"] else "",
+    )
+    trace_dict = trace.to_dict()
+    store.insert_trace(trace_dict)
+    log_json_event("workflow_trace", workflow="briefing", status=trace_status, total_ms=total_ms,
+                   tokens=trace.total_tokens, cost_usd=trace_dict["estimated_cost_usd"])
     return briefing
 
 

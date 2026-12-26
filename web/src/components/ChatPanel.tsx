@@ -325,9 +325,26 @@ export function ChatPanel({
 
                 {msg.role === 'assistant' && !msg.streaming && msg.usage && (
                   <div className="turn-footer">
+                    {msg.verification?.grounded && (
+                      <span className="verified-tag" title="Citations and links verified deterministically in Python">
+                        <ShieldCheck size={12} />
+                        <span>Grounded ✓</span>
+                      </span>
+                    )}
+                    {msg.verification?.urls_stripped && (
+                      <span className="unverified-tag">URLs stripped</span>
+                    )}
                     {msg.tools.length > 0 && (
                       <span>
                         {msg.tools.length} tool call{msg.tools.length === 1 ? '' : 's'}
+                      </span>
+                    )}
+                    {msg.telemetry && (
+                      <span>
+                        {msg.telemetry.total_ms}ms
+                        {msg.telemetry.estimated_cost_usd > 0
+                          ? ` · $${msg.telemetry.estimated_cost_usd.toFixed(4)}`
+                          : ''}
                       </span>
                     )}
                     <span>
