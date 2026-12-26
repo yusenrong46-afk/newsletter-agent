@@ -3,8 +3,11 @@ import type {
   AgentEvent,
   BriefingsResponse,
   EvalsResponse,
+  FeedbackItem,
+  FeedbackListResponse,
   HealthResponse,
   InventoryResponse,
+  OverrideResponse,
   SearchMode,
   SearchResponse,
   StatusResponse,
@@ -50,6 +53,38 @@ export function getTraces(limit = 50, workflow?: string): Promise<TracesResponse
 
 export function getEvals(refresh = false): Promise<EvalsResponse> {
   return fetchJson<EvalsResponse>(refresh ? '/api/evals?refresh=1' : '/api/evals')
+}
+
+export function saveOverride(payload: {
+  group_key: string
+  category?: string | null
+  muted?: boolean
+  note?: string
+  reset?: boolean
+}): Promise<OverrideResponse> {
+  return fetchJson<OverrideResponse>('/api/overrides', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export function getFeedback(limit = 100): Promise<FeedbackListResponse> {
+  return fetchJson<FeedbackListResponse>(`/api/feedback?limit=${limit}`)
+}
+
+export function submitFeedback(payload: {
+  target_type: FeedbackItem['target_type']
+  target_id: string
+  rating: 1 | -1
+  tag?: string
+  context?: Record<string, unknown>
+}): Promise<{ ok: boolean; item: FeedbackItem }> {
+  return fetchJson<{ ok: boolean; item: FeedbackItem }>('/api/feedback', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
 }
 
 export function searchIndex(params: {

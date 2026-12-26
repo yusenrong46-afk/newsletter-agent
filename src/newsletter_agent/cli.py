@@ -144,6 +144,43 @@ def command_eval(args) -> int:
                             approved=args.yes, runs=args.runs)
 
 
+def command_feedback(args) -> int:
+    import json
+
+    from .store import InventoryStore
+
+    store = InventoryStore()
+    try:
+        if args.export:
+            payload = store.export_feedback_eval_cases(anonymize=args.anonymize)
+            target = Path(args.export).expanduser()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            config.write_private_file(target, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            print(
+                f"Exported {payload['counts']['feedback_cases']} feedback case(s) and "
+                f"{payload['counts']['overrides']} override(s) "
+                f"({'anonymized' if payload['anonymized'] else 'raw'}) -> {target}"
+            )
+            return 0
+        items = store.list_feedback(limit=args.limit)
+        overrides = store.list_overrides()
+        print(f"Feedback entries: {len(items)} · Active overrides: {len(overrides)}")
+        for item in items[:20]:
+            mark = "+1" if item["rating"] > 0 else "-1"
+            tag = f" [{item['tag']}]" if item["tag"] else ""
+            print(f"  {item['created_at']}  {mark}  {item['target_type']}:{item['target_id']}{tag}")
+        for ov in overrides.values():
+            parts = []
+            if ov["category"]:
+                parts.append(f"category={ov['category']}")
+            if ov["muted"]:
+                parts.append("muted")
+            print(f"  override  {ov['group_key']}  ({', '.join(parts) or 'note'})")
+        return 0
+    finally:
+        store.close()
+
+
 def command_mcp_server(args) -> int:
     from .gmail_server import run_gmail_server
 
@@ -230,6 +267,14 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--runs", type=int, default=1, metavar="N",
                           help="Repeat the eval N times (1-10) and report the mean and range")
     evaluate.set_defaults(handler=command_eval)
+
+    feedback = commands.add_parser("feedback", help="List user feedback/overrides or export anonymized eval cases")
+    feedback.add_argument("--list", action="store_true", help="Print saved feedback and overrides")
+    feedback.add_argument("--export", metavar="FILE", help="Write eval-ready JSON cases to FILE")
+    feedback.add_argument("--anonymize", action=argparse.BooleanOptionalAction, default=True,
+                          help="Hash identifying fields when exporting (default: enabled)")
+    feedback.add_argument("--limit", type=int, default=50, help="Maximum feedback items to display (default: 50)")
+    feedback.set_defaults(handler=command_feedback)
 
     commands.add_parser("mcp-server", help="Run the Gmail MCP server (used internally)").set_defaults(
         handler=command_mcp_server)

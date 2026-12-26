@@ -12,10 +12,13 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
+  ThumbsDown,
+  ThumbsUp,
   Wrench,
   X,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
+import { submitFeedback } from '../api'
 import type { ApprovalState, ChatMessage, Citation, ToolTrace, WorkbenchMode } from '../types'
 import { MarkdownText } from './MarkdownText'
 
@@ -198,8 +201,25 @@ export function ChatPanel({
   onCitationClick,
 }: ChatPanelProps) {
   const [draft, setDraft] = useState('')
+  const [turnFeedback, setTurnFeedback] = useState<Record<string, { rating: 1 | -1; tag?: string }>>({})
   const endRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
+
+  const sendTurnFeedback = (msg: ChatMessage, rating: 1 | -1, tag?: string) => {
+    const resolvedTag = tag ?? (rating === 1 ? 'helpful' : '')
+    setTurnFeedback((prev) => ({ ...prev, [msg.id]: { rating, tag: resolvedTag } }))
+    void submitFeedback({
+      target_type: 'chat_turn',
+      target_id: msg.id,
+      rating,
+      tag: resolvedTag,
+      context: {
+        tools: msg.tools.map((t) => t.name),
+        grounded: msg.verification?.grounded ?? null,
+        mode,
+      },
+    }).catch(() => {})
+  }
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
@@ -324,37 +344,74 @@ export function ChatPanel({
                 )}
 
                 {msg.role === 'assistant' && !msg.streaming && msg.usage && (
-                  <div className="turn-footer">
-                    {msg.verification?.grounded && (
-                      <span className="verified-tag" title="Citations and links verified deterministically in Python">
-                        <ShieldCheck size={12} />
-                        <span>Grounded ✓</span>
-                      </span>
-                    )}
-                    {msg.verification?.urls_stripped && (
-                      <span className="unverified-tag">URLs stripped</span>
-                    )}
-                    {msg.tools.length > 0 && (
+                  <>
+                    <div className="turn-footer">
+                      {msg.verification?.grounded && (
+                        <span className="verified-tag" title="Citations and links verified deterministically in Python">
+                          <ShieldCheck size={12} />
+                          <span>Grounded ✓</span>
+                        </span>
+                      )}
+                      {msg.verification?.urls_stripped && (
+                        <span className="unverified-tag">URLs stripped</span>
+                      )}
+                      {msg.tools.length > 0 && (
+                        <span>
+                          {msg.tools.length} tool call{msg.tools.length === 1 ? '' : 's'}
+                        </span>
+                      )}
+                      {msg.telemetry && (
+                        <span>
+                          {msg.telemetry.total_ms}ms
+                          {msg.telemetry.estimated_cost_usd > 0
+                            ? ` · $${msg.telemetry.estimated_cost_usd.toFixed(4)}`
+                            : ''}
+                        </span>
+                      )}
                       <span>
-                        {msg.tools.length} tool call{msg.tools.length === 1 ? '' : 's'}
+                        {msg.usage.total_tokens > 0
+                          ? `${msg.usage.total_tokens.toLocaleString()} tokens (${msg.usage.model_calls} model call${
+                              msg.usage.model_calls === 1 ? '' : 's'
+                            })`
+                          : '0 tokens (offline demo)'}
                       </span>
-                    )}
-                    {msg.telemetry && (
-                      <span>
-                        {msg.telemetry.total_ms}ms
-                        {msg.telemetry.estimated_cost_usd > 0
-                          ? ` · $${msg.telemetry.estimated_cost_usd.toFixed(4)}`
-                          : ''}
+                      <span className="fb-inline fb-right">
+                        <button
+                          type="button"
+                          className={`fb-btn ${turnFeedback[msg.id]?.rating === 1 ? 'active-up' : ''}`}
+                          aria-label="Helpful answer"
+                          onClick={() => sendTurnFeedback(msg, 1, 'helpful')}
+                        >
+                          <ThumbsUp size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className={`fb-btn ${turnFeedback[msg.id]?.rating === -1 ? 'active-down' : ''}`}
+                          aria-label="Flag answer issue"
+                          onClick={() => sendTurnFeedback(msg, -1)}
+                        >
+                          <ThumbsDown size={12} />
+                        </button>
                       </span>
+                    </div>
+                    {turnFeedback[msg.id]?.rating === -1 && (
+                      <div className="fb-tag-row" aria-label="Tag failure mode">
+                        <span>Tag issue:</span>
+                        {(['bad_tool_choice', 'hallucination', 'missing_citation', 'too_verbose'] as const).map(
+                          (tag) => (
+                            <button
+                              key={tag}
+                              type="button"
+                              className={`fb-tag-chip ${turnFeedback[msg.id]?.tag === tag ? 'active' : ''}`}
+                              onClick={() => sendTurnFeedback(msg, -1, tag)}
+                            >
+                              {tag.replaceAll('_', ' ')}
+                            </button>
+                          ),
+                        )}
+                      </div>
                     )}
-                    <span>
-                      {msg.usage.total_tokens > 0
-                        ? `${msg.usage.total_tokens.toLocaleString()} tokens (${msg.usage.model_calls} model call${
-                            msg.usage.model_calls === 1 ? '' : 's'
-                          })`
-                        : '0 tokens (offline demo)'}
-                    </span>
-                  </div>
+                  </>
                 )}
               </article>
             ))}

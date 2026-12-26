@@ -4,13 +4,20 @@ import {
   Clock,
   Cpu,
   Database,
+  Download,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { getEvals, getHealth, getTraces } from '../api'
-import type { EvalsResponse, HealthResponse, TraceEntry, TracesResponse } from '../types'
+import { getEvals, getFeedback, getHealth, getTraces } from '../api'
+import type {
+  EvalsResponse,
+  FeedbackListResponse,
+  HealthResponse,
+  TraceEntry,
+  TracesResponse,
+} from '../types'
 
 function pct(val: number | null | undefined): string {
   if (val === null || val === undefined) return '—'
@@ -40,6 +47,7 @@ interface OpsData {
   health: HealthResponse | null
   traces: TracesResponse | null
   evals: EvalsResponse | null
+  feedback: FeedbackListResponse | null
   error: string | null
   loaded: boolean
 }
@@ -52,6 +60,7 @@ export function OpsPanel() {
     health: null,
     traces: null,
     evals: null,
+    feedback: null,
     error: null,
     loaded: false,
   })
@@ -62,10 +71,11 @@ export function OpsPanel() {
       getHealth(),
       getTraces(50, workflowFilter || undefined),
       getEvals(refreshTick > 0),
+      getFeedback(50),
     ])
-      .then(([health, traces, evals]) => {
+      .then(([health, traces, evals, feedback]) => {
         if (!cancelled) {
-          setData({ health, traces, evals, error: null, loaded: true })
+          setData({ health, traces, evals, feedback, error: null, loaded: true })
           setRefreshing(false)
         }
       })
@@ -444,6 +454,67 @@ export function OpsPanel() {
                 </tbody>
               </table>
             </div>
+          )}
+        </div>
+
+        {/* Feedback & Override Flywheel */}
+        <div className="ops-section">
+          <div className="ops-section-head">
+            <div>
+              <h2 className="ops-heading">Feedback &amp; Override Flywheel</h2>
+              <p className="ops-subcopy">
+                {data.feedback
+                  ? `${data.feedback.counts.total} rating(s) (${data.feedback.counts.positive} +1 / ${data.feedback.counts.negative} -1) · ${data.feedback.counts.overrides} active publication override(s)`
+                  : 'Rate answers, search hits, or override publication categories to collect regression cases.'}
+              </p>
+            </div>
+            <a
+              id="ops-export-feedback-btn"
+              className="btn-ghost-sm"
+              href="/api/feedback/export?anonymize=1&download=1"
+              download="newsletter-agent-feedback-eval.json"
+            >
+              <Download size={13} />
+              <span>Export Anonymized Eval JSON</span>
+            </a>
+          </div>
+
+          {data.feedback && data.feedback.items.length > 0 ? (
+            <div className="ops-table-wrap">
+              <table className="ops-table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Surface</th>
+                    <th>Rating</th>
+                    <th>Tag</th>
+                    <th>Target</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.feedback.items.slice(0, 15).map((item) => (
+                    <tr key={item.feedback_id}>
+                      <td className="mono">{formatClock(item.created_at)}</td>
+                      <td>
+                        <span className="pill pill-info">{item.target_type}</span>
+                      </td>
+                      <td>
+                        <span className={`pill ${item.rating > 0 ? 'pill-good' : 'pill-warn'}`}>
+                          {item.rating > 0 ? '+1' : '-1'}
+                        </span>
+                      </td>
+                      <td>{item.tag ? <code>{item.tag}</code> : '—'}</td>
+                      <td className="mono">{item.target_id}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <p className="empty-hint">
+              No feedback ratings submitted yet. Use 👍 / 👎 in Agent Chat, Hybrid Search, or Briefing bullets, or
+              override a publication category in the sidebar.
+            </p>
           )}
         </div>
       </div>

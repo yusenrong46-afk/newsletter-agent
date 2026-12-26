@@ -213,3 +213,25 @@ def test_scheduled_run_without_consent_does_nothing(monkeypatch):
     monkeypatch.setattr(briefing_module, "briefing_with_real_gmail",
                         lambda *args: (_ for _ in ()).throw(AssertionError("must not run")))
     assert briefing_module.run_briefing_command(scheduled=True) == 2
+
+
+def test_muted_publications_are_skipped_by_select_issues():
+    report = {
+        "publications_observed": [
+            {"group_key": "a", "name": "The Quiet Ledger", "muted": False},
+            {"group_key": "b", "name": "Byte Garden", "muted": True},
+        ],
+        "publications_provisional": [],
+        "messages": [
+            {
+                "message_id": "1", "group_key": "a", "classification": "editorial_newsletter",
+                "internal_date": 5, "publication_name": None, "from": "", "subject": "s", "received": "r",
+            },
+            {
+                "message_id": "2", "group_key": "b", "classification": "editorial_newsletter",
+                "internal_date": 5, "publication_name": None, "from": "", "subject": "s", "received": "r",
+            },
+        ],
+    }
+    assert [i["message_id"] for i in select_issues(report, settings())] == ["1"]
+

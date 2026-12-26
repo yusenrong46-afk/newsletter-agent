@@ -81,12 +81,20 @@ def name_matches(name: str, patterns: list[str]) -> bool:
     return any(pattern.casefold() in name.casefold() for pattern in patterns)
 
 
+def muted_group_keys(report: dict) -> set[str]:
+    groups = report.get("publications_observed", []) + report.get("publications_provisional", [])
+    return {group["group_key"] for group in groups if group.get("muted")}
+
+
 def select_issues(report: dict, settings: dict, since_ms: int = 0) -> list[dict]:
     """Pick newsletter issues from a report. The names come from Python's grouping."""
     names = publication_names(report)
+    muted = muted_group_keys(report)
     issues = []
     for message in report["messages"]:
         if message["classification"] not in settings["categories"] or message["internal_date"] < since_ms:
+            continue
+        if message.get("group_key") in muted:
             continue
         publication = names.get(message["group_key"]) or message["publication_name"] or message["from"]
         if settings["include"] and not name_matches(publication, settings["include"]):

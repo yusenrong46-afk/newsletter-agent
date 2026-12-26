@@ -86,3 +86,65 @@ def test_html_report_numbers_match_the_json(tmp_path):
 
 def test_page_title_is_escaped():
     assert "<title>&lt;x&gt;</title>" in page("<x>", "")
+
+
+def test_user_category_overrides_preserve_reconciliation_and_revert_cleanly(tmp_path):
+    from newsletter_agent.report import apply_overrides_to_report
+    from newsletter_agent.store import InventoryStore
+
+    google = fake_gmail([
+        newsletter("a1", list_id="alpha.example", labels=("UNREAD",)),
+        newsletter("a2", list_id="alpha.example"),
+        newsletter("b1", list_id="beta.example", labels=("UNREAD",)),
+    ])
+    report, _ = run_workflow(tmp_path, google)
+    assert report["reconciliation"]["ok"] is True
+    assert group_by_key(report, "list:alpha.example")["category"] == "editorial_newsletter"
+
+    # Override alpha -> promotional_subscription and mute beta
+    overrides = {
+        "list:alpha.example": {"group_key": "list:alpha.example", "category": "promotional_subscription",
+                               "muted": False, "note": "marketing"},
+        "list:beta.example": {"group_key": "list:beta.example", "category": None, "muted": True, "note": ""},
+    }
+    updated = apply_overrides_to_report(report, overrides)
+    assert updated["reconciliation"]["ok"] is True
+    alpha = group_by_key(updated, "list:alpha.example")
+    beta = group_by_key(updated, "list:beta.example")
+    assert alpha["category"] == "promotional_subscription" and alpha["overridden"] is True
+    assert beta["muted"] is True and beta["overridden"] is False
+    assert updated["category_breakdown"]["promotional_subscription"] == 2
+    assert updated["category_breakdown"]["editorial_newsletter"] == 1
+
+    # Override alpha -> transactional removes it from subscription groups while keeping reconciliation valid
+    non_sub = apply_overrides_to_report(
+        updated,
+        {"list:alpha.example": {"group_key": "list:alpha.example", "category": "transactional", "muted": False}},
+    )
+    assert non_sub["reconciliation"]["ok"] is True
+    assert non_sub["counts"]["subscription_messages"] == 1
+    assert non_sub["counts"]["publications_observed"] == 1
+
+    # Clearing overrides restores original cached LLM labels without re-calling OpenAI
+    reverted = apply_overrides_to_report(non_sub, {})
+    assert reverted["reconciliation"]["ok"] is True
+    assert reverted["counts"]["subscription_messages"] == 3
+    assert group_by_key(reverted, "list:alpha.example")["category"] == "editorial_newsletter"
+    assert group_by_key(reverted, "list:alpha.example")["overridden"] is False
+
+    # Persisted store overrides apply directly inside build_report on subsequent runs without mutating cache
+    store = InventoryStore(tmp_path / "inventory")
+    try:
+        store.set_override("list:alpha.example", category="product_update", muted=False)
+        cached_before = {k: v["classification"] for k, v in store.classifications.items()}
+    finally:
+        store.close()
+    rerun, _ = run_workflow(tmp_path, google)
+    assert rerun["reconciliation"]["ok"] is True
+    assert group_by_key(rerun, "list:alpha.example")["category"] == "product_update"
+    store2 = InventoryStore(tmp_path / "inventory")
+    try:
+        assert {k: v["classification"] for k, v in store2.classifications.items()} == cached_before
+    finally:
+        store2.close()
+

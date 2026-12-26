@@ -40,9 +40,10 @@ from .chat import (
     stream_demo_agent_turn,
     summarize_with_gmail,
 )
-from .classify import OPENAI_SDK_RETRIES, OPENAI_TIMEOUT_SECONDS
+from .classify import ALL_CATEGORIES, OPENAI_SDK_RETRIES, OPENAI_TIMEOUT_SECONDS
 from .demo import OfflineModel, SyntheticGmail, build_demo_mailbox, demo_gmail_client
 from .inventory import run_inventory
+from .report import apply_overrides_to_report
 from .scan import InventoryOptions
 from .search import HybridSearchIndex, SearchMode, resolve_query_embedder, sync_saved_artifacts_to_index
 from .store import InventoryStore, list_briefing_paths, load_latest_briefing, load_latest_report
@@ -222,6 +223,10 @@ class WorkbenchState:
         self.report = load_latest_report()
         self.briefing = load_latest_briefing()
         self.store = InventoryStore()
+        if self.report is not None:
+            overrides = self.store.list_overrides()
+            if overrides:
+                self.report = apply_overrides_to_report(self.report, overrides)
         self.search_index = HybridSearchIndex(self.store)
         if self.search_index.count_documents() == 0:
             sync_saved_artifacts_to_index(self.store)
@@ -738,6 +743,100 @@ def create_app(
             del wb.sessions[session_id]
         return JSONResponse({"ok": True})
 
+    async def api_get_overrides(_request: Request) -> JSONResponse:
+        overrides = wb.store.list_overrides() if wb.store else {}
+        return JSONResponse({"overrides": list(overrides.values())})
+
+    async def api_post_override(request: Request) -> JSONResponse:
+        body, problem = await read_body(request)
+        if problem is not None:
+            return problem
+        if not isinstance(body, dict) or not str(body.get("group_key", "")).strip():
+            return JSONResponse({"error": "group_key is required."}, status_code=400)
+        if wb.store is None:
+            return JSONResponse({"error": "Store is not ready."}, status_code=503)
+
+        gkey = str(body["group_key"]).strip()
+        if body.get("reset") is True:
+            wb.store.delete_override(gkey)
+        else:
+            existing = wb.store.list_overrides().get(gkey) or {}
+            category = body["category"] if "category" in body else existing.get("category")
+            if category is not None:
+                category = str(category).strip() or None
+            if category is not None and category not in ALL_CATEGORIES:
+                return JSONResponse(
+                    {"error": f"category must be null or one of: {', '.join(ALL_CATEGORIES)}"},
+                    status_code=400,
+                )
+            muted_raw = body["muted"] if "muted" in body else existing.get("muted", False)
+            if not isinstance(muted_raw, bool):
+                return JSONResponse({"error": "muted must be a JSON boolean."}, status_code=400)
+            note = str(body.get("note", existing.get("note", ""))).strip()
+            wb.store.set_override(gkey, category=category, muted=muted_raw, note=note)
+
+        overrides = wb.store.list_overrides()
+        if wb.report is not None:
+            wb.report = apply_overrides_to_report(wb.report, overrides)
+        return JSONResponse({
+            "ok": True,
+            "overrides": list(overrides.values()),
+            "report": wb.report,
+        })
+
+    async def api_get_feedback(request: Request) -> JSONResponse:
+        raw_limit = request.query_params.get("limit", "100").strip()
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            return JSONResponse({"error": "limit must be an integer."}, status_code=400)
+        limit = min(max(limit, 1), 500)
+        items = wb.store.list_feedback(limit=limit) if wb.store else []
+        overrides = wb.store.list_overrides() if wb.store else {}
+        return JSONResponse({
+            "items": items,
+            "counts": {
+                "total": len(items),
+                "positive": sum(1 for item in items if item["rating"] > 0),
+                "negative": sum(1 for item in items if item["rating"] < 0),
+                "overrides": len(overrides),
+            },
+        })
+
+    async def api_post_feedback(request: Request) -> JSONResponse:
+        body, problem = await read_body(request)
+        if problem is not None:
+            return problem
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "Request body must be a JSON object."}, status_code=400)
+        if wb.store is None:
+            return JSONResponse({"error": "Store is not ready."}, status_code=503)
+        rating = body.get("rating")
+        if isinstance(rating, bool) or not isinstance(rating, int) or rating not in (1, -1):
+            return JSONResponse({"error": "rating must be 1 or -1."}, status_code=400)
+        try:
+            item = wb.store.add_feedback(
+                target_type=str(body.get("target_type", "")).strip(),
+                target_id=str(body.get("target_id", "")).strip(),
+                rating=rating,
+                tag=str(body.get("tag", "")).strip(),
+                context=body.get("context") if isinstance(body.get("context"), dict) else None,
+            )
+        except ValueError as error:
+            return JSONResponse({"error": str(error)}, status_code=400)
+        return JSONResponse({"ok": True, "item": item}, status_code=201)
+
+    async def api_export_feedback(request: Request) -> JSONResponse:
+        if wb.store is None:
+            return JSONResponse({"error": "Store is not ready."}, status_code=503)
+        anon_param = request.query_params.get("anonymize", "1").strip().lower()
+        anonymize = anon_param not in ("0", "false", "no")
+        payload = wb.store.export_feedback_eval_cases(anonymize=anonymize)
+        headers: dict[str, str] = {}
+        if request.query_params.get("download", "").strip() in ("1", "true", "yes"):
+            headers["Content-Disposition"] = 'attachment; filename="newsletter-agent-feedback-eval.json"'
+        return JSONResponse(payload, headers=headers)
+
     async def serve_spa(request: Request) -> Response:
         rel = request.path_params.get("path", "").lstrip("/")
         if rel == "api" or rel.startswith("api/"):
@@ -760,6 +859,11 @@ def create_app(
         Route("/api/search", api_search, methods=["GET"]),
         Route("/api/traces", api_traces, methods=["GET"]),
         Route("/api/evals", api_evals, methods=["GET"]),
+        Route("/api/overrides", api_get_overrides, methods=["GET"]),
+        Route("/api/overrides", api_post_override, methods=["POST"]),
+        Route("/api/feedback", api_get_feedback, methods=["GET"]),
+        Route("/api/feedback", api_post_feedback, methods=["POST"]),
+        Route("/api/feedback/export", api_export_feedback, methods=["GET"]),
         Route("/api/chat/stream", api_chat_stream, methods=["POST"]),
         Route("/api/chat/approve", api_chat_approve, methods=["POST"]),
         Route("/api/chat/reset", api_chat_reset, methods=["POST"]),

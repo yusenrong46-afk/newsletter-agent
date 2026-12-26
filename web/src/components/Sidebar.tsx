@@ -1,5 +1,19 @@
-import { ArrowUpRight, BookOpen, CheckCircle2, Mail, Search, Sparkles, Trash2 } from 'lucide-react'
+import {
+  ArrowUpRight,
+  BookOpen,
+  CheckCircle2,
+  Mail,
+  RotateCcw,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
+  ThumbsDown,
+  ThumbsUp,
+  Trash2,
+  VolumeX,
+} from 'lucide-react'
 import { useMemo, useState } from 'react'
+import { submitFeedback } from '../api'
 import type { BriefingData, InventoryReport, PublicationGroup } from '../types'
 
 type SidebarTab = 'publications' | 'briefings' | 'cleanup'
@@ -8,7 +22,17 @@ const CATEGORY_LABEL: Record<string, string> = {
   editorial_newsletter: 'Newsletter',
   promotional_subscription: 'Promotion',
   product_update: 'Product update',
+  transactional: 'Transactional',
+  personal_or_other: 'Personal / other',
 }
+
+const OVERRIDE_CATEGORIES = [
+  { value: 'editorial_newsletter', label: 'Editorial newsletter' },
+  { value: 'promotional_subscription', label: 'Promotional' },
+  { value: 'product_update', label: 'Product update' },
+  { value: 'transactional', label: 'Transactional (hide)' },
+  { value: 'personal_or_other', label: 'Personal / other (hide)' },
+]
 
 interface SidebarProps {
   report: InventoryReport | null
@@ -17,6 +41,12 @@ interface SidebarProps {
   highlightedPublication: string | null
   onAskPrompt: (prompt: string) => void
   onSearchPublication: (publication: string) => void
+  onSaveOverride: (payload: {
+    group_key: string
+    category?: string | null
+    muted?: boolean
+    reset?: boolean
+  }) => Promise<void>
 }
 
 export function Sidebar({
@@ -26,9 +56,39 @@ export function Sidebar({
   highlightedPublication,
   onAskPrompt,
   onSearchPublication,
+  onSaveOverride,
 }: SidebarProps) {
   const [tab, setTab] = useState<SidebarTab>('publications')
   const [filter, setFilter] = useState('')
+  const [editingKey, setEditingKey] = useState<string | null>(null)
+  const [savingKey, setSavingKey] = useState<string | null>(null)
+  const [bulletRatings, setBulletRatings] = useState<Record<string, 1 | -1>>({})
+
+  const handleOverride = async (payload: {
+    group_key: string
+    category?: string | null
+    muted?: boolean
+    reset?: boolean
+  }) => {
+    setSavingKey(payload.group_key)
+    try {
+      await onSaveOverride(payload)
+      if (payload.reset) setEditingKey(null)
+    } finally {
+      setSavingKey(null)
+    }
+  }
+
+  const handleBulletFeedback = (bulletKey: string, publication: string, rating: 1 | -1) => {
+    setBulletRatings((prev) => ({ ...prev, [bulletKey]: rating }))
+    void submitFeedback({
+      target_type: 'briefing_bullet',
+      target_id: bulletKey,
+      rating,
+      tag: rating === 1 ? 'helpful' : 'unsupported_bullet',
+      context: { publication },
+    }).catch(() => {})
+  }
 
   const publications = useMemo<PublicationGroup[]>(() => {
     if (!report) return []
@@ -145,16 +205,26 @@ export function Sidebar({
                   const isHighlighted =
                     highlightedPublication &&
                     pub.name.toLowerCase() === highlightedPublication.toLowerCase()
+                  const isEditing = editingKey === pub.group_key
+                  const isSaving = savingKey === pub.group_key
                   return (
                     <li
                       key={pub.group_key}
-                      className={`pub-item ${isHighlighted ? 'highlighted' : ''}`}
+                      className={`pub-item ${isHighlighted ? 'highlighted' : ''} ${pub.muted ? 'muted-pub' : ''}`}
                     >
                       <div className="pub-header">
                         <span className="pub-name">{pub.name}</span>
-                        <span className={`pill pill-${pub.category}`}>
-                          {CATEGORY_LABEL[pub.category] || pub.category}
-                        </span>
+                        <div className="pub-badges">
+                          {pub.overridden && <span className="pill pill-info">Overridden</span>}
+                          {pub.muted && (
+                            <span className="pill pill-warn" title="Muted from daily briefings">
+                              Muted
+                            </span>
+                          )}
+                          <span className={`pill pill-${pub.category}`}>
+                            {CATEGORY_LABEL[pub.category] || pub.category}
+                          </span>
+                        </div>
                       </div>
                       <div className="pub-meta">
                         <span>
@@ -185,7 +255,69 @@ export function Sidebar({
                           <Sparkles size={12} />
                           <span>Summarize</span>
                         </button>
+                        <button
+                          type="button"
+                          className={`ghost-action ${isEditing ? 'active' : ''}`}
+                          onClick={() => setEditingKey(isEditing ? null : pub.group_key)}
+                          title="Override category or mute from briefings"
+                        >
+                          <SlidersHorizontal size={12} />
+                          <span>Override</span>
+                        </button>
                       </div>
+
+                      {isEditing && (
+                        <div className="override-editor">
+                          <select
+                            className="override-select"
+                            value={pub.category}
+                            disabled={isSaving}
+                            aria-label={`Override category for ${pub.name}`}
+                            onChange={(e) =>
+                              void handleOverride({
+                                group_key: pub.group_key,
+                                category: e.target.value,
+                                muted: Boolean(pub.muted),
+                              })
+                            }
+                          >
+                            {OVERRIDE_CATEGORIES.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                          <div className="override-row">
+                            <button
+                              type="button"
+                              className={`ghost-action ${pub.muted ? 'active' : ''}`}
+                              disabled={isSaving}
+                              onClick={() =>
+                                void handleOverride({
+                                  group_key: pub.group_key,
+                                  muted: !pub.muted,
+                                })
+                              }
+                            >
+                              <VolumeX size={12} />
+                              <span>{pub.muted ? 'Unmute' : 'Mute briefing'}</span>
+                            </button>
+                            {(pub.overridden || pub.muted) && (
+                              <button
+                                type="button"
+                                className="ghost-action"
+                                disabled={isSaving}
+                                onClick={() =>
+                                  void handleOverride({ group_key: pub.group_key, reset: true })
+                                }
+                              >
+                                <RotateCcw size={12} />
+                                <span>Reset</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
                     </li>
                   )
                 })}
@@ -228,9 +360,33 @@ export function Sidebar({
                       {section.issues.map((issue) => (
                         <div key={issue.message_id} className="briefing-issue">
                           <ul className="briefing-bullets">
-                            {issue.bullets.map((b, i) => (
-                              <li key={`${issue.message_id}-${i}`}>{b}</li>
-                            ))}
+                            {issue.bullets.map((b, i) => {
+                              const bKey = `${issue.message_id}:${i}`
+                              const rating = bulletRatings[bKey]
+                              return (
+                                <li key={bKey} className="briefing-bullet-row">
+                                  <span>{b}</span>
+                                  <span className="fb-inline">
+                                    <button
+                                      type="button"
+                                      className={`fb-btn ${rating === 1 ? 'active-up' : ''}`}
+                                      aria-label="Helpful bullet"
+                                      onClick={() => handleBulletFeedback(bKey, section.publication, 1)}
+                                    >
+                                      <ThumbsUp size={11} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className={`fb-btn ${rating === -1 ? 'active-down' : ''}`}
+                                      aria-label="Flag unsupported bullet"
+                                      onClick={() => handleBulletFeedback(bKey, section.publication, -1)}
+                                    >
+                                      <ThumbsDown size={11} />
+                                    </button>
+                                  </span>
+                                </li>
+                              )
+                            })}
                           </ul>
                           <div className="briefing-source">{issue.subject}</div>
                         </div>

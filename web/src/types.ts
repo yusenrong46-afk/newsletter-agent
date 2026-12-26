@@ -23,6 +23,43 @@ export interface PublicationGroup {
   trend?: string
   senders?: string[]
   weekly_counts?: number[]
+  overridden?: boolean
+  muted?: boolean
+  override_note?: string
+}
+
+export interface PublicationOverride {
+  group_key: string
+  category: string | null
+  muted: boolean
+  note: string
+  updated_at: string
+}
+
+export interface OverrideResponse {
+  ok: boolean
+  overrides: PublicationOverride[]
+  report: InventoryReport | null
+}
+
+export interface FeedbackItem {
+  feedback_id: string
+  created_at: string
+  target_type: 'chat_turn' | 'search_hit' | 'briefing_bullet' | 'publication'
+  target_id: string
+  rating: 1 | -1
+  tag: string
+  context: Record<string, unknown>
+}
+
+export interface FeedbackListResponse {
+  items: FeedbackItem[]
+  counts: {
+    total: number
+    positive: number
+    negative: number
+    overrides: number
+  }
 }
 
 export interface CleanupSuggestion {

@@ -1,6 +1,14 @@
 import { Activity, Bot, Loader2, Moon, PanelLeft, Search, Shield, Sun } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { getBriefings, getInventory, getStatus, resetSession, streamChat, submitApproval } from './api'
+import {
+  getBriefings,
+  getInventory,
+  getStatus,
+  resetSession,
+  saveOverride,
+  streamChat,
+  submitApproval,
+} from './api'
 import { ChatPanel } from './components/ChatPanel'
 import { OpsPanel } from './components/OpsPanel'
 import { SearchPanel } from './components/SearchPanel'
@@ -282,6 +290,16 @@ export function App() {
     void handleSend(prompt)
   }
 
+  const handleSaveOverride = useCallback(
+    async (payload: { group_key: string; category?: string | null; muted?: boolean; reset?: boolean }) => {
+      const res = await saveOverride(payload)
+      if (res.report) {
+        setReport(res.report)
+      }
+    },
+    [],
+  )
+
   if (loadingInit) {
     return (
       <div className="boot-screen">
@@ -378,6 +396,7 @@ export function App() {
             highlightedPublication={highlightedPub}
             onAskPrompt={(prompt) => void handleSend(prompt)}
             onSearchPublication={handleSearchPublication}
+            onSaveOverride={handleSaveOverride}
           />
         )}
 

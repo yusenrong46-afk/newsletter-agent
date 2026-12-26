@@ -489,3 +489,97 @@ def test_healthz_traces_and_evals_endpoints_record_workflow_telemetry():
         assert edata["chat_tools"]["guardrail_refusal_rate"] == 1.0
 
 
+def test_overrides_and_feedback_flywheel_endpoints_and_cli(tmp_path, monkeypatch):
+    from newsletter_agent import cli
+    from newsletter_agent.store import InventoryStore
+
+    app = create_app(mode="demo", now=FIXED_NOW)
+    with TestClient(app, base_url=LOCAL_URL) as client:
+        inv = client.get("/api/inventory").json()["report"]
+        target_pub = inv["publications_observed"][0]
+        gkey = target_pub["group_key"]
+        orig_cat = target_pub["category"]
+        new_cat = "promotional_subscription" if orig_cat != "promotional_subscription" else "product_update"
+
+        # Invalid category rejected
+        bad = client.post("/api/overrides", json={"group_key": gkey, "category": "not_a_real_category"})
+        assert bad.status_code == 400
+
+        # Valid category override + mute recomputes report with intact reconciliation
+        res = client.post("/api/overrides", json={"group_key": gkey, "category": new_cat, "muted": True})
+        assert res.status_code == 200
+        updated_report = res.json()["report"]
+        assert updated_report["reconciliation"]["ok"] is True
+        groups = updated_report["publications_observed"] + updated_report["publications_provisional"]
+        updated_pub = next(g for g in groups if g["group_key"] == gkey)
+        assert updated_pub["category"] == new_cat and updated_pub["overridden"] is True and updated_pub["muted"] is True
+
+        # Reset restores original model classification
+        reset_res = client.post("/api/overrides", json={"group_key": gkey, "reset": True})
+        assert reset_res.status_code == 200
+        restored_groups = (
+            reset_res.json()["report"]["publications_observed"]
+            + reset_res.json()["report"]["publications_provisional"]
+        )
+        restored_pub = next(g for g in restored_groups if g["group_key"] == gkey)
+        assert restored_pub["category"] == orig_cat and restored_pub["overridden"] is False
+
+        # Feedback validation + privacy stripping + anonymized export
+        assert client.post(
+            "/api/feedback", json={"target_type": "invalid", "target_id": "x", "rating": 1}
+        ).status_code == 400
+        assert client.post(
+            "/api/feedback", json={"target_type": "chat_turn", "target_id": "x", "rating": True}
+        ).status_code == 400
+
+        fb = client.post(
+            "/api/feedback",
+            json={
+                "target_type": "search_hit",
+                "target_id": "doc:secret-pub-123",
+                "rating": -1,
+                "tag": "poor_retrieval",
+                "context": {
+                    "publication": "Private Newsletter Name",
+                    "query": "confidential query text",
+                    "body": "RAW_BODY_MUST_BE_STRIPPED",
+                    "mode": "hybrid",
+                },
+            },
+        )
+        assert fb.status_code == 201
+        assert "body" not in fb.json()["item"]["context"]
+
+        exported_anon = client.get("/api/feedback/export?anonymize=1").json()
+        assert exported_anon["anonymized"] is True
+        assert exported_anon["counts"]["feedback_cases"] == 1
+        dumped_anon = json.dumps(exported_anon)
+        assert "Private Newsletter Name" not in dumped_anon
+        assert "confidential query text" not in dumped_anon
+        assert "RAW_BODY_MUST_BE_STRIPPED" not in dumped_anon
+        assert exported_anon["cases"][0]["tag"] == "poor_retrieval"
+
+    # Verify `newsletter-agent feedback --export` CLI subcommand
+    monkeypatch.setenv("NEWSLETTER_AGENT_HOME", str(tmp_path / "home"))
+    store = InventoryStore()
+    try:
+        store.add_feedback(
+            target_type="chat_turn", target_id="t1", rating=-1, tag="bad_tool_choice",
+            context={"publication": "Secret Pub"},
+        )
+        store.set_override("list:secret.example", category="product_update", muted=True)
+    finally:
+        store.close()
+
+    out_file = tmp_path / "exported_eval.json"
+    assert cli.main(["feedback", "--list"]) == 0
+    assert cli.main(["feedback", "--export", str(out_file)]) == 0
+    exported_cli = json.loads(out_file.read_text(encoding="utf-8"))
+    assert exported_cli["anonymized"] is True
+    assert exported_cli["counts"]["feedback_cases"] == 1
+    assert exported_cli["counts"]["overrides"] == 1
+    assert "Secret Pub" not in out_file.read_text(encoding="utf-8")
+    assert "secret.example" not in out_file.read_text(encoding="utf-8")
+
+
+

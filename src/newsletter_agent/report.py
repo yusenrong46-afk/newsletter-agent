@@ -111,7 +111,7 @@ def most_common(values) -> str | None:
 
 
 def build_group(key: str, messages: list[dict], other_messages: list[dict], zone,
-                window: tuple[int, int] | None = None) -> dict:
+                window: tuple[int, int] | None = None, override: dict | None = None) -> dict:
     """Summarize one publication group using exact counts from stored records."""
     newest = max(messages, key=lambda message: message["record"]["internal_date"])
     names = Counter(m["result"]["publication_name"] for m in messages if m["result"]["publication_name"])
@@ -143,6 +143,9 @@ def build_group(key: str, messages: list[dict], other_messages: list[dict], zone
         else "exact sender address, no List-ID",
         "other_messages_same_identity": dict(Counter(m["result"]["classification"] for m in other_messages)),
         "has_unsubscribe_header": any(m["record"]["has_list_unsubscribe"] for m in messages),
+        "overridden": bool(override and override.get("category")),
+        "muted": bool(override and override.get("muted")),
+        "override_note": str(override.get("note", "")) if override else "",
         "weekly_counts": weekly_counts(dates, window) if window else [],
         "trend": trend(dates, window) if window else None,
         "example": {
@@ -153,16 +156,25 @@ def build_group(key: str, messages: list[dict], other_messages: list[dict], zone
     }
 
 
-def build_groups(classified: list[dict], zone=None, window: tuple[int, int] | None = None) -> list[dict]:
+def build_groups(
+    classified: list[dict],
+    zone=None,
+    window: tuple[int, int] | None = None,
+    overrides: dict[str, dict] | None = None,
+) -> list[dict]:
     """Only subscription categories form publications; other mail stays visible beside them."""
     subscription, other = defaultdict(list), defaultdict(list)
+    override_map = overrides or {}
     for message in classified:
         key = group_key(message["record"])
         if message["result"]["classification"] in SUBSCRIPTION_CATEGORIES:
             subscription[key].append(message)
         else:
             other[key].append(message)
-    groups = [build_group(key, messages, other.get(key, []), zone, window) for key, messages in subscription.items()]
+    groups = [
+        build_group(key, messages, other.get(key, []), zone, window, override=override_map.get(key))
+        for key, messages in subscription.items()
+    ]
     return sorted(groups, key=lambda group: (-group["received_count"], group["name"].lower(), group["group_key"]))
 
 
@@ -284,8 +296,9 @@ class Outcomes:
     not_candidate_senders: Counter
 
 
-def collect_outcomes(run: InventoryRun) -> Outcomes:
+def collect_outcomes(run: InventoryRun, overrides: dict[str, dict] | None = None) -> Outcomes:
     state, classifications = run.state, run.store.classifications
+    override_map = overrides if overrides is not None else run.store.list_overrides()
     records = in_scope_records(run)
     triage = triage_messages(records)
 
@@ -308,7 +321,16 @@ def collect_outcomes(run: InventoryRun) -> Outcomes:
             continue
         result = classifications.get(classification_cache_key(record["id"], body_policy(decision)))
         if result:
-            classified.append({"record": record, "result": result, "unread": is_unread(run, record)})
+            gkey = group_key(record)
+            ov = override_map.get(gkey)
+            effective = dict(result)
+            effective["model_classification"] = result["classification"]
+            if ov and ov.get("category") in ALL_CATEGORIES:
+                effective["classification"] = ov["category"]
+                effective["overridden"] = True
+            else:
+                effective["overridden"] = False
+            classified.append({"record": record, "result": effective, "unread": is_unread(run, record)})
         elif record["id"] in state.unresolved:
             unresolved.append(
                 {"message_id": record["id"], "subject": record["subject"], "reason": state.unresolved[record["id"]]}
@@ -321,13 +343,14 @@ def collect_outcomes(run: InventoryRun) -> Outcomes:
 def build_report(run: InventoryRun) -> dict:
     zone = config.display_zone()
     state = run.state
-    outcomes = collect_outcomes(run)
+    overrides = run.store.list_overrides()
+    outcomes = collect_outcomes(run, overrides=overrides)
     classified = outcomes.classified
 
     categories = {name: 0 for name in ALL_CATEGORIES}
     categories.update(Counter(m["result"]["classification"] for m in classified))
     window = (state.window_start_ms, state.window_end_ms)
-    groups = build_groups(classified, zone, window)
+    groups = build_groups(classified, zone, window, overrides=overrides)
     observed = [group for group in groups if group["status"] == "observed"]
     provisional = [group for group in groups if group["status"] == "provisional"]
     body_statuses = Counter(m["result"]["body_status"] for m in classified)
@@ -401,6 +424,9 @@ def build_report(run: InventoryRun) -> dict:
                 "from": m["record"]["from"], "internal_date": m["record"]["internal_date"],
                 "received": display_time(m["record"]["internal_date"], zone),
                 "unread": m["unread"], "classification": m["result"]["classification"],
+                "model_classification": m["result"].get("model_classification", m["result"]["classification"]),
+                "overridden": bool(m["result"].get("overridden", False)),
+                "has_list_unsubscribe": bool(m["record"].get("has_list_unsubscribe", False)),
                 "publication_name": m["result"]["publication_name"], "confidence": m["result"]["confidence"],
                 "rationale": m["result"]["rationale"], "body_status": m["result"]["body_status"],
             }
@@ -415,6 +441,97 @@ def build_report(run: InventoryRun) -> dict:
         },
         "preflight": run.preflight,
         "notes": build_notes(run, counts, body_statuses),
+        "reconciliation": {"ok": not problems, "problems": problems},
+    }
+
+
+def apply_overrides_to_report(report: dict, overrides: dict[str, dict]) -> dict:
+    """Deterministically recompute report groups, counts, cleanup advice, and reconciliation for user overrides.
+
+    Always derives from each message's original `model_classification` so overrides can be
+    changed or deleted cleanly without ever mutating cached LLM classifications.
+    """
+    zone = config.display_zone()
+    prior_groups = {
+        group["group_key"]: group
+        for group in (report.get("publications_observed", []) + report.get("publications_provisional", []))
+    }
+    run_meta = report.get("run", {})
+    window = (
+        (int(run_meta["window_start_ms"]), int(run_meta["window_end_ms"]))
+        if "window_start_ms" in run_meta and "window_end_ms" in run_meta
+        else None
+    )
+
+    updated_messages: list[dict] = []
+    classified: list[dict] = []
+    for msg in report.get("messages", []):
+        gkey = str(msg["group_key"])
+        base_cat = str(msg.get("model_classification") or msg["classification"])
+        ov = overrides.get(gkey)
+        if ov and ov.get("category") in ALL_CATEGORIES:
+            effective_cat = str(ov["category"])
+            is_overridden = True
+        else:
+            effective_cat = base_cat
+            is_overridden = False
+
+        fallback_unsub = prior_groups.get(gkey, {}).get("has_unsubscribe_header", False)
+        has_unsub = bool(msg.get("has_list_unsubscribe", fallback_unsub))
+        new_msg = {
+            **msg,
+            "classification": effective_cat,
+            "model_classification": base_cat,
+            "overridden": is_overridden,
+            "has_list_unsubscribe": has_unsub,
+        }
+        updated_messages.append(new_msg)
+        classified.append({
+            "record": {
+                "id": new_msg["message_id"],
+                "thread_id": new_msg.get("thread_id", ""),
+                "from": new_msg["from"],
+                "subject": new_msg["subject"],
+                "internal_date": int(new_msg["internal_date"]),
+                "list_id": gkey.removeprefix("list:") if gkey.startswith("list:") else "",
+                "has_list_unsubscribe": has_unsub,
+            },
+            "result": {
+                "classification": effective_cat,
+                "model_classification": base_cat,
+                "overridden": is_overridden,
+                "publication_name": new_msg.get("publication_name"),
+                "confidence": new_msg.get("confidence", "medium"),
+                "rationale": new_msg.get("rationale", ""),
+                "body_status": new_msg.get("body_status", "available"),
+            },
+            "unread": bool(new_msg.get("unread", False)),
+        })
+
+    categories = {name: 0 for name in ALL_CATEGORIES}
+    categories.update(Counter(m["result"]["classification"] for m in classified))
+    groups = build_groups(classified, zone, window, overrides=overrides)
+    observed = [group for group in groups if group["status"] == "observed"]
+    provisional = [group for group in groups if group["status"] == "provisional"]
+    subscription_messages = [m for m in classified if m["result"]["classification"] in SUBSCRIPTION_CATEGORIES]
+
+    counts = dict(report.get("counts", {}))
+    counts["subscription_messages"] = len(subscription_messages)
+    counts["subscription_unread"] = sum(1 for m in subscription_messages if m["unread"])
+    counts["publications_observed"] = len(observed)
+    counts["publications_provisional"] = len(provisional)
+
+    unread_fresh = bool(report.get("cleanup_advice", {}).get("available", True))
+    problems = check_reconciliation(counts, categories, groups)
+    return {
+        **report,
+        "counts": counts,
+        "category_breakdown": categories,
+        "publications_observed": observed,
+        "publications_provisional": provisional,
+        "possible_duplicates": find_possible_duplicates(groups),
+        "cleanup_advice": cleanup_advice(groups, unread_flags_fresh=unread_fresh),
+        "messages": updated_messages,
         "reconciliation": {"ok": not problems, "problems": problems},
     }
 

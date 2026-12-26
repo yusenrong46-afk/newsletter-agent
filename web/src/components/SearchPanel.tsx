@@ -1,6 +1,6 @@
-import { ArrowUpRight, Loader2, Search, SlidersHorizontal } from 'lucide-react'
+import { ArrowUpRight, Loader2, Search, SlidersHorizontal, ThumbsDown, ThumbsUp } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { searchIndex } from '../api'
+import { searchIndex, submitFeedback } from '../api'
 import type { SearchHit, SearchMode } from '../types'
 
 const SAMPLE_QUERIES = [
@@ -35,11 +35,23 @@ export function SearchPanel({
 }: SearchPanelProps) {
   const [mode, setMode] = useState<SearchMode>('hybrid')
   const [days, setDays] = useState<string>('')
+  const [hitRatings, setHitRatings] = useState<Record<string, 1 | -1>>({})
   const [searchState, setSearchState] = useState<{
     queryKey: string
     results: SearchHit[]
     error: string | null
   }>({ queryKey: '', results: [], error: null })
+
+  const handleHitFeedback = (hit: SearchHit, rating: 1 | -1) => {
+    setHitRatings((prev) => ({ ...prev, [hit.doc_id]: rating }))
+    void submitFeedback({
+      target_type: 'search_hit',
+      target_id: hit.doc_id,
+      rating,
+      tag: rating === 1 ? 'helpful' : 'poor_retrieval',
+      context: { mode, publication: hit.publication, query: query.trim().slice(0, 120) },
+    }).catch(() => {})
+  }
 
   const trimmed = query.trim()
   const currentKey = trimmed ? `${trimmed}|${mode}|${publication}|${days}` : ''
@@ -224,6 +236,24 @@ export function SearchPanel({
                     Cosine {hit.vector_score !== null ? hit.vector_score.toFixed(3) : '—'}
                   </span>
                   <span className="score-pill muted">id: {hit.message_id}</span>
+                  <span className="fb-inline fb-right">
+                    <button
+                      type="button"
+                      className={`fb-btn ${hitRatings[hit.doc_id] === 1 ? 'active-up' : ''}`}
+                      aria-label="Relevant search result"
+                      onClick={() => handleHitFeedback(hit, 1)}
+                    >
+                      <ThumbsUp size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`fb-btn ${hitRatings[hit.doc_id] === -1 ? 'active-down' : ''}`}
+                      aria-label="Irrelevant search result"
+                      onClick={() => handleHitFeedback(hit, -1)}
+                    >
+                      <ThumbsDown size={12} />
+                    </button>
+                  </span>
                 </div>
               </article>
             ))}
