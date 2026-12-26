@@ -13,7 +13,7 @@ import sys
 from collections import Counter
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from openai import AsyncOpenAI, OpenAIError
+from openai import AsyncOpenAI, OpenAI, OpenAIError
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from . import config
@@ -337,6 +337,10 @@ async def classify_pending(run: "InventoryRun", gmail: GmailMcpClient, openai_cl
 
 def make_openai_client() -> AsyncOpenAI:
     return AsyncOpenAI(api_key=config.get_api_key(), timeout=OPENAI_TIMEOUT_SECONDS, max_retries=OPENAI_SDK_RETRIES)
+
+
+def make_sync_openai_client() -> OpenAI:
+    return OpenAI(api_key=config.get_api_key(), timeout=OPENAI_TIMEOUT_SECONDS, max_retries=OPENAI_SDK_RETRIES)
 
 
 def confirm_paid_run(preflight: dict) -> bool:

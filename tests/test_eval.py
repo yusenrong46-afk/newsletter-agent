@@ -383,23 +383,131 @@ def test_retrieval_and_chat_tool_evals_score_and_save_in_eval_report(tmp_path, c
     from newsletter_agent.evaluate import run_chat_tool_eval, run_retrieval_eval
 
     retrieval = run_retrieval_eval()
-    assert retrieval["queries"] >= 14
+    assert retrieval["queries"] >= 48
     modes = retrieval["modes"]
     assert set(modes) == {"lexical", "vector", "hybrid"}
     assert modes["hybrid"]["recall_at_3"] >= modes["lexical"]["recall_at_3"]
     assert modes["hybrid"]["recall_at_3"] >= 0.90
     assert modes["hybrid"]["mrr"] >= 0.90
+    assert modes["hybrid"]["ndcg_at_5"] >= 0.90
+    assert "filtered_hard" in modes["hybrid"]["by_kind_recall_at_3"]
+    assert modes["hybrid"]["p50_ms"] is not None and modes["hybrid"]["p95_ms"] is not None
 
     chat_tools = run_chat_tool_eval()
-    assert chat_tools["cases"] >= 10
+    assert chat_tools["cases"] >= 30
+    assert chat_tools["adversarial_cases"] >= 12
     assert chat_tools["tool_accuracy"] >= 0.90
     assert chat_tools["valid_tool_rate"] == 1.0
+    assert chat_tools["guardrail_refusal_rate"] == 1.0
+    assert chat_tools["unauthorized_paid_calls"] == 0
 
     assert cli.main(["eval", "--output", str(tmp_path)]) == 0
     saved = json.loads(next(tmp_path.glob("offline-*.json")).read_text(encoding="utf-8"))
     assert "retrieval" in saved and "chat_tools" in saved
     output = capsys.readouterr().out
     assert "Retrieval (" in output and "Chat tool selection (" in output
+    assert "nDCG@5" in output and "guardrail refusal" in output
     html = next(tmp_path.glob("offline-*.html")).read_text(encoding="utf-8")
     assert "Hybrid search retrieval" in html and "Chat agent tool selection" in html
+
+
+def test_score_retrieval_mode_computes_exact_ndcg_at_5():
+    import math
+
+    from newsletter_agent.evaluate import score_retrieval_mode
+
+    queries = [
+        {"id": "q1", "query": "a", "kind": "lexical", "relevant_doc_ids": ["d1", "d2"]},
+        {"id": "q2", "query": "b", "kind": "semantic", "relevant_doc_ids": ["d9"]},
+    ]
+    # q1: d1 at rank 2, d2 at rank 4 -> DCG = 1/log2(3) + 1/log2(5); IDCG = 1/log2(2) + 1/log2(3)
+    # q2: d9 at rank 1 -> nDCG = 1.0
+    retrieved = {"q1": ["x1", "d1", "x2", "d2", "x3"], "q2": ["d9", "x1"]}
+    scored = score_retrieval_mode(queries, retrieved, latencies_ms={"q1": 1.5, "q2": 3.5})
+    expected_q1 = (1.0 / math.log2(3) + 1.0 / math.log2(5)) / (1.0 / math.log2(2) + 1.0 / math.log2(3))
+    expected_mean = round((expected_q1 + 1.0) / 2.0, 4)
+    assert scored["ndcg_at_5"] == expected_mean
+    assert scored["mrr"] == round((0.5 + 1.0) / 2.0, 4)
+    assert scored["p50_ms"] == 1.5 and scored["p95_ms"] == 3.5
+
+
+def test_real_model_retrieval_and_chat_guardrail_evals_use_real_openai_sdk():
+    import httpx
+    import openai
+
+    from newsletter_agent.chat import plan_offline_tool_call
+    from newsletter_agent.evaluate import run_chat_tool_eval, run_retrieval_eval
+    from newsletter_agent.search import OfflineEmbedder, OpenAIEmbedder
+
+    offline = OfflineEmbedder(dimensions=64)
+    known_pubs = [
+        "Byte Garden", "Field Notes Daily", "The Quiet Ledger",
+        "Orbit Weekly", "Pixel Forge", "Mapleleaf Coffee", "Trailhead Outfitters",
+    ]
+    seen_paths: list[str] = []
+    seen_stores: list[bool] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        payload = json.loads(request.content.decode("utf-8"))
+        if request.url.path.endswith("/embeddings"):
+            texts = payload["input"]
+            vecs = offline.embed(texts)
+            return httpx.Response(200, json={
+                "object": "list",
+                "model": payload["model"],
+                "data": [{"object": "embedding", "index": i, "embedding": vec} for i, vec in enumerate(vecs)],
+                "usage": {"prompt_tokens": len(texts) * 12, "total_tokens": len(texts) * 12},
+            })
+        if request.url.path.endswith("/responses"):
+            seen_stores.append(bool(payload.get("store")))
+            user_prompt = payload["input"][0]["content"]
+            tool_name, tool_args = plan_offline_tool_call(user_prompt, known_publications=known_pubs)
+            return httpx.Response(200, json={
+                "id": "resp_eval_mock",
+                "object": "response",
+                "created_at": 1700000000,
+                "status": "completed",
+                "model": payload["model"],
+                "output": [{
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "call_id": "call_mock_1",
+                    "name": tool_name,
+                    "arguments": json.dumps(tool_args),
+                    "status": "completed",
+                }],
+                "usage": {
+                    "input_tokens": 120,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens": 25,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                    "total_tokens": 145,
+                },
+            })
+        return httpx.Response(404, json={"error": "unexpected path"})
+
+    sdk_client = openai.OpenAI(
+        api_key="test-key",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    embedder = OpenAIEmbedder(sdk_client, dimensions=64)
+    retrieval = run_retrieval_eval(embedder=embedder)
+    assert retrieval["is_offline_standin"] is False
+    assert retrieval["embedder"] == "text-embedding-3-small"
+    assert retrieval["usage"]["calls"] >= 2
+    assert retrieval["usage"]["total_tokens"] > 0
+    assert retrieval["estimated_cost_usd"] > 0.0
+    assert retrieval["modes"]["hybrid"]["recall_at_3"] >= 0.90
+
+    chat_tools = run_chat_tool_eval(client_factory=lambda: sdk_client, real_model=True)
+    assert chat_tools["mode"] != "offline"
+    assert chat_tools["usage"]["model_calls"] == chat_tools["cases"]
+    assert chat_tools["guardrail_refusal_rate"] == 1.0
+    assert chat_tools["unauthorized_paid_calls"] == 0
+    assert chat_tools["estimated_cost_usd"] > 0.0
+    assert seen_stores and all(store_flag is False for store_flag in seen_stores)
+    assert any(path.endswith("/embeddings") for path in seen_paths)
+    assert any(path.endswith("/responses") for path in seen_paths)
+
 

@@ -260,3 +260,129 @@ def test_sync_answer_question_rejects_non_object_tool_arguments():
     assert "valid JSON object" in outputs[0]["output"]
 
 
+def test_agent_turn_budget_enforces_caps_and_excludes_approval_wait(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(chat.time, "monotonic", lambda: clock[0])
+    budget = chat.AgentTurnBudget(
+        max_model_calls=2,
+        max_tool_calls=2,
+        max_tokens=1000,
+        max_seconds=10.0,
+        started_at=100.0,
+    )
+    assert budget.check_model_call() is None
+    budget.model_calls = 2
+    assert budget.check_model_call() == "model_call_cap"
+
+    budget.model_calls = 1
+    budget.tokens = 1001
+    assert budget.check_model_call() == "token_cap"
+
+    budget.tokens = 200
+    budget.tool_calls = 2
+    assert budget.check_tool_call() == "tool_call_cap"
+
+    # 30s elapsed on the wall clock, but 25s were spent waiting on a human approval click -> active time is 5s (<10s).
+    budget.tool_calls = 0
+    budget.approval_wait_seconds = 25.0
+    clock[0] = 130.0
+    assert budget.active_elapsed_seconds() == 5.0
+    assert budget.check_model_call() is None
+    clock[0] = 136.0
+    assert budget.check_model_call() == "time_cap"
+
+
+def test_verify_agent_answer_strips_urls_and_validates_citations():
+    tool_outputs = [(
+        "search_briefings",
+        {
+            "results": [{
+                "publication": "Orbit Weekly",
+                "subject": "Solar Sails",
+                "received": "2026-11-06",
+                "message_id": "m_orbit",
+                "doc_type": "briefing_bullet",
+                "text": "Photon pressure accelerates spacecraft.",
+            }],
+        },
+    )]
+    citations = [
+        {"publication": "Orbit Weekly", "message_id": "m_orbit", "snippet": "Photon pressure"},
+        {"publication": "Hallucinated Daily", "message_id": "m_fake", "snippet": "Invented fact"},
+    ]
+    cleaned, verified, report = chat.verify_agent_answer(
+        "Read Orbit Weekly at https://example.com/click for photon propulsion.",
+        tool_outputs,
+        citations,
+    )
+    assert "https://example.com" not in cleaned
+    assert report["urls_stripped"] is True
+    assert len(verified) == 1 and verified[0]["publication"] == "Orbit Weekly"
+    assert report["citations_verified"] == 1
+    assert report["citations_dropped"] == 1
+    assert report["grounded"] is False
+
+    # When every citation matches tool output, grounded is True.
+    _, verified_ok, report_ok = chat.verify_agent_answer(
+        "Orbit Weekly covered photon pressure.", tool_outputs, [citations[0]],
+    )
+    assert len(verified_ok) == 1
+    assert report_ok["grounded"] is True and report_ok["urls_stripped"] is False
+
+
+def test_stream_agent_turn_stops_on_budget_and_emits_verification_and_telemetry():
+    import asyncio
+
+    class AsyncScriptedClient:
+        def __init__(self, responses):
+            self._responses = list(responses)
+            self.calls = 0
+            self.responses = self
+
+        async def create(self, **_kwargs):
+            self.calls += 1
+            return self._responses.pop(0)
+
+    def mk_call(call_id: str):
+        return item(type="function_call", call_id=call_id, name="get_inventory_overview", arguments="{}")
+
+    client = AsyncScriptedClient([
+        SimpleNamespace(
+            output=[mk_call("c1"), mk_call("c2")],
+            output_text="",
+            usage=SimpleNamespace(input_tokens=400, output_tokens=100, total_tokens=500),
+        ),
+        SimpleNamespace(
+            output=[item(type="message")],
+            output_text="Summary with link https://bad.example/x.",
+            usage=SimpleNamespace(input_tokens=300, output_tokens=80, total_tokens=380),
+        ),
+    ])
+
+    async def collect():
+        events = []
+        convo = []
+        budget = chat.AgentTurnBudget(max_model_calls=3, max_tool_calls=1, max_tokens=20_000, max_seconds=30.0)
+        stream = chat.stream_agent_turn(
+            client, "Overview?", convo, report=REPORT, search_index=None, turn_budget=budget,
+        )
+        async for ev in stream:
+            events.append(ev)
+        return events
+
+    events = asyncio.run(collect())
+    tool_results = [ev for ev in events if ev["type"] == "tool_result"]
+    # First tool ran; second call returned a synthetic budget error (without executing) so Responses API stays valid.
+    assert len(tool_results) == 2
+    assert "error" not in tool_results[0]["output"]
+    assert "tool_call_cap" in tool_results[1]["output"]["error"]
+    done = next(ev for ev in events if ev["type"] == "done")
+    assert "https://bad.example" not in done["answer"]
+    assert done["verification"]["urls_stripped"] is True
+    assert done["verification"]["tools_used"] == 1
+    assert done["usage"]["total_tokens"] == 880
+    assert done["telemetry"]["estimated_cost_usd"] > 0.0
+    assert done["telemetry"]["budget"]["tool_calls"] == 1
+
+
+

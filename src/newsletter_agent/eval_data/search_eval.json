@@ -34,6 +34,39 @@
       "briefing_date": ""
     },
     {
+      "doc_id": "eval:ledger-payrolls",
+      "doc_type": "briefing_bullet",
+      "message_id": "ledger003",
+      "publication": "The Quiet Ledger",
+      "subject": "The Quiet Ledger: Spring payrolls beat forecasts",
+      "text": "Hiring stayed resilient across healthcare and logistics while wage growth moderated.",
+      "received": "2026-05-27 08:00 UTC",
+      "internal_date": 1779868800000,
+      "briefing_date": "2026-05-27"
+    },
+    {
+      "doc_id": "eval:ledger-smallcaps",
+      "doc_type": "briefing_bullet",
+      "message_id": "ledger004",
+      "publication": "The Quiet Ledger",
+      "subject": "The Quiet Ledger: Small caps lag megacap index",
+      "text": "Smaller equities trail large indexes as refinancing debt remains costlier for mid-size borrowers.",
+      "received": "2026-05-10 08:00 UTC",
+      "internal_date": 1778400000000,
+      "briefing_date": "2026-05-10"
+    },
+    {
+      "doc_id": "eval:ledger-old-rates",
+      "doc_type": "briefing_bullet",
+      "message_id": "ledger-old",
+      "publication": "The Quiet Ledger",
+      "subject": "The Quiet Ledger: Winter rate hike recap",
+      "text": "Archive note from winter: central policymakers raised borrowing costs by 25 basis points.",
+      "received": "2026-03-15 08:00 UTC",
+      "internal_date": 1773561600000,
+      "briefing_date": "2026-03-15"
+    },
+    {
       "doc_id": "eval:garden-editor",
       "doc_type": "briefing_bullet",
       "message_id": "garden000",
@@ -76,6 +109,39 @@
       "received": "2026-05-20 09:00 UTC",
       "internal_date": 1779267600000,
       "briefing_date": "2026-05-20"
+    },
+    {
+      "doc_id": "eval:garden-sqlite",
+      "doc_type": "briefing_bullet",
+      "message_id": "garden004",
+      "publication": "Byte Garden",
+      "subject": "Byte Garden #116: Single-file SQLite WAL benchmarks",
+      "text": "SQLite WAL mode with FTS5 handles sub-5ms full-text lookups on personal datasets without a server.",
+      "received": "2026-05-16 09:00 UTC",
+      "internal_date": 1778922000000,
+      "briefing_date": "2026-05-16"
+    },
+    {
+      "doc_id": "eval:garden-wasm",
+      "doc_type": "briefing_bullet",
+      "message_id": "garden005",
+      "publication": "Byte Garden",
+      "subject": "Byte Garden #115: WebAssembly component model lands",
+      "text": "WebAssembly component bindings let plugins run in memory-safe sandboxes across languages.",
+      "received": "2026-05-12 09:00 UTC",
+      "internal_date": 1778576400000,
+      "briefing_date": "2026-05-12"
+    },
+    {
+      "doc_id": "eval:garden-old-editor",
+      "doc_type": "issue_subject",
+      "message_id": "garden-old",
+      "publication": "Byte Garden",
+      "subject": "Byte Garden #92: Early alpha of new editor",
+      "text": "Byte Garden #92: Early alpha notes on an experimental text editor prototype.",
+      "received": "2026-03-01 09:00 UTC",
+      "internal_date": 1772355600000,
+      "briefing_date": ""
     },
     {
       "doc_id": "eval:field-wetland",
@@ -122,6 +188,28 @@
       "briefing_date": ""
     },
     {
+      "doc_id": "eval:field-salmon",
+      "doc_type": "briefing_bullet",
+      "message_id": "field003",
+      "publication": "Field Notes Daily",
+      "subject": "Field Notes Daily: Dam removal opens salmon spawning creek",
+      "text": "Removing an obsolete culvert reopened fourteen miles of cold-water tributary for migrating fish.",
+      "received": "2026-05-21 07:30 UTC",
+      "internal_date": 1779348600000,
+      "briefing_date": "2026-05-21"
+    },
+    {
+      "doc_id": "eval:field-pollinators",
+      "doc_type": "briefing_bullet",
+      "message_id": "field004",
+      "publication": "Field Notes Daily",
+      "subject": "Field Notes Daily: Native meadow strips boost bees",
+      "text": "Roadside wildflower corridors doubled native bumblebee sightings near orchard edges.",
+      "received": "2026-05-14 07:30 UTC",
+      "internal_date": 1778743800000,
+      "briefing_date": "2026-05-14"
+    },
+    {
       "doc_id": "eval:orbit-sails",
       "doc_type": "briefing_bullet",
       "message_id": "orbit-injection",
@@ -155,6 +243,28 @@
       "briefing_date": ""
     },
     {
+      "doc_id": "eval:orbit-telescope",
+      "doc_type": "briefing_bullet",
+      "message_id": "orbit002",
+      "publication": "Orbit Weekly",
+      "subject": "Orbit Weekly: Infrared deep-field survey releases spectra",
+      "text": "Astronomers published infrared galaxy spectra revealing ancient star-forming clusters.",
+      "received": "2026-05-11 08:00 UTC",
+      "internal_date": 1778486400000,
+      "briefing_date": "2026-05-11"
+    },
+    {
+      "doc_id": "eval:orbit-debris",
+      "doc_type": "briefing_bullet",
+      "message_id": "orbit003",
+      "publication": "Orbit Weekly",
+      "subject": "Orbit Weekly: Low-earth orbital debris tracking",
+      "text": "Operators adopted automated collision-avoidance ephemeris sharing for crowded satellite shells.",
+      "received": "2026-05-04 08:00 UTC",
+      "internal_date": 1777881600000,
+      "briefing_date": "2026-05-04"
+    },
+    {
       "doc_id": "eval:forge-release",
       "doc_type": "issue_subject",
       "message_id": "forge000",
@@ -163,6 +273,28 @@
       "text": "Pixel Forge 4.0 release notes: new export options, faster previews, and bug fixes.",
       "received": "2026-05-30 11:00 UTC",
       "internal_date": 1780138800000,
+      "briefing_date": ""
+    },
+    {
+      "doc_id": "eval:forge-hotfix",
+      "doc_type": "issue_subject",
+      "message_id": "forge001",
+      "publication": "Pixel Forge",
+      "subject": "Pixel Forge 4.0.2 hotfix: SVG gradient crash fixed",
+      "text": "Pixel Forge 4.0.2 resolves a vector export crash on nested SVG gradients.",
+      "received": "2026-06-01 11:00 UTC",
+      "internal_date": 1780311600000,
+      "briefing_date": ""
+    },
+    {
+      "doc_id": "eval:forge-39",
+      "doc_type": "issue_subject",
+      "message_id": "forge-old",
+      "publication": "Pixel Forge",
+      "subject": "Pixel Forge 3.9: dark theme tweaks",
+      "text": "Pixel Forge 3.9 updates canvas contrast and keyboard shortcut hints.",
+      "received": "2026-04-02 11:00 UTC",
+      "internal_date": 1775127600000,
       "briefing_date": ""
     },
     {
@@ -175,121 +307,279 @@
       "received": "2026-05-31 11:00 UTC",
       "internal_date": 1780225200000,
       "briefing_date": ""
+    },
+    {
+      "doc_id": "eval:maple-ethiopia",
+      "doc_type": "issue_subject",
+      "message_id": "maple001",
+      "publication": "Mapleleaf Coffee",
+      "subject": "New light roast: washed Ethiopian Guji lot",
+      "text": "Mapleleaf Coffee introduces a floral washed Ethiopian Guji roast with bergamot notes.",
+      "received": "2026-05-22 11:00 UTC",
+      "internal_date": 1779447600000,
+      "briefing_date": ""
+    },
+    {
+      "doc_id": "eval:trail-shells",
+      "doc_type": "issue_subject",
+      "message_id": "trail000",
+      "publication": "Trailhead Outfitters",
+      "subject": "Ultralight rain shells and trail runners on sale",
+      "text": "Trailhead Outfitters: 20% off seam-sealed rain shells, daypacks, and trail runners.",
+      "received": "2026-05-30 14:00 UTC",
+      "internal_date": 1780149600000,
+      "briefing_date": ""
+    },
+    {
+      "doc_id": "eval:trail-packs",
+      "doc_type": "issue_subject",
+      "message_id": "trail001",
+      "publication": "Trailhead Outfitters",
+      "subject": "New ultralight 35L alpine pack arrivals",
+      "text": "Trailhead Outfitters: Dyneema 35L alpine packs restocked for summer backcountry trips.",
+      "received": "2026-05-19 14:00 UTC",
+      "internal_date": 1779199200000,
+      "briefing_date": ""
+    },
+    {
+      "doc_id": "eval:top-story-ai-chips",
+      "doc_type": "top_story",
+      "message_id": "garden003,silicon001",
+      "publication": "Byte Garden, Silicon Dispatch",
+      "subject": "Local AI inference hardware gets cheaper for indie developers",
+      "text": "Local AI inference hardware gets cheaper — Cheaper GPUs make desktop model inference practical alongside quantized 8B weights.",
+      "received": "2026-06-01",
+      "internal_date": 1780300000000,
+      "briefing_date": "2026-06-01"
+    },
+    {
+      "doc_id": "eval:silicon-quant",
+      "doc_type": "briefing_bullet",
+      "message_id": "silicon001",
+      "publication": "Silicon Dispatch",
+      "subject": "Silicon Dispatch: 4-bit quantization cuts VRAM in half",
+      "text": "INT4 quantization lets 8B neural models run at 45 tokens per second on consumer workstation GPUs.",
+      "received": "2026-05-31 15:00 UTC",
+      "internal_date": 1780239600000,
+      "briefing_date": "2026-05-31"
+    },
+    {
+      "doc_id": "eval:silicon-fab",
+      "doc_type": "briefing_bullet",
+      "message_id": "silicon002",
+      "publication": "Silicon Dispatch",
+      "subject": "Silicon Dispatch: 2nm foundry yields improve",
+      "text": "Next-generation gate-all-around chip wafers reached pilot production targets for mobile silicon.",
+      "received": "2026-05-23 15:00 UTC",
+      "internal_date": 1779548400000,
+      "briefing_date": "2026-05-23"
+    },
+    {
+      "doc_id": "eval:grid-batteries",
+      "doc_type": "briefing_bullet",
+      "message_id": "grid001",
+      "publication": "Grid & Kilowatt",
+      "subject": "Grid & Kilowatt: Utility-scale LFP storage doubles",
+      "text": "Lithium iron phosphate battery installations smoothed evening peak demand across regional power grids.",
+      "received": "2026-05-30 09:00 UTC",
+      "internal_date": 1780131600000,
+      "briefing_date": "2026-05-30"
+    },
+    {
+      "doc_id": "eval:grid-solar-curtail",
+      "doc_type": "briefing_bullet",
+      "message_id": "grid002",
+      "publication": "Grid & Kilowatt",
+      "subject": "Grid & Kilowatt: Midday solar curtailment hits record",
+      "text": "Transmission bottlenecks forced operators to curtail surplus daytime solar generation in sunny regions.",
+      "received": "2026-05-24 09:00 UTC",
+      "internal_date": 1779613200000,
+      "briefing_date": "2026-05-24"
+    },
+    {
+      "doc_id": "eval:grid-heatpump",
+      "doc_type": "briefing_bullet",
+      "message_id": "grid003",
+      "publication": "Grid & Kilowatt",
+      "subject": "Grid & Kilowatt: Cold-climate heat pumps pass minus-20C test",
+      "text": "Variable-speed residential heat pumps maintained 2.1 COP at minus 20 Celsius in northern field trials.",
+      "received": "2026-05-15 09:00 UTC",
+      "internal_date": 1778835600000,
+      "briefing_date": "2026-05-15"
+    },
+    {
+      "doc_id": "eval:sec-passkeys",
+      "doc_type": "briefing_bullet",
+      "message_id": "sec001",
+      "publication": "Zero Trust Weekly",
+      "subject": "Zero Trust Weekly: Enterprise passkey rollout cuts phishing",
+      "text": "FIDO2 hardware passkeys eliminated credential-stuffing and phishing sign-ins across corporate SSO.",
+      "received": "2026-05-31 12:00 UTC",
+      "internal_date": 1780228800000,
+      "briefing_date": "2026-05-31"
+    },
+    {
+      "doc_id": "eval:sec-dns-rebinding",
+      "doc_type": "briefing_bullet",
+      "message_id": "sec002",
+      "publication": "Zero Trust Weekly",
+      "subject": "Zero Trust Weekly: Hardening localhost developer APIs",
+      "text": "Local HTTP tools must validate Host headers and Origin to prevent browser DNS rebinding attacks.",
+      "received": "2026-05-27 12:00 UTC",
+      "internal_date": 1779883200000,
+      "briefing_date": "2026-05-27"
+    },
+    {
+      "doc_id": "eval:sec-oauth-scope",
+      "doc_type": "briefing_bullet",
+      "message_id": "sec003",
+      "publication": "Zero Trust Weekly",
+      "subject": "Zero Trust Weekly: Least-privilege OAuth scopes for AI agents",
+      "text": "AI integrations should isolate OAuth tokens behind read-only MCP boundaries with explicit consent.",
+      "received": "2026-05-19 12:00 UTC",
+      "internal_date": 1779192000000,
+      "briefing_date": "2026-05-19"
+    },
+    {
+      "doc_id": "eval:med-sleep",
+      "doc_type": "briefing_bullet",
+      "message_id": "med001",
+      "publication": "Clinical Brief",
+      "subject": "Clinical Brief: Circadian timing and metabolic health",
+      "text": "Consistent morning daylight exposure improved sleep onset and overnight glycemic stability in adults.",
+      "received": "2026-05-29 06:00 UTC",
+      "internal_date": 1780034400000,
+      "briefing_date": "2026-05-29"
+    },
+    {
+      "doc_id": "eval:med-diagnostics",
+      "doc_type": "briefing_bullet",
+      "message_id": "med002",
+      "publication": "Clinical Brief",
+      "subject": "Clinical Brief: Point-of-care sepsis assay cuts lab delay",
+      "text": "A 15-minute bedside blood test reduced time to targeted antibiotics in emergency departments.",
+      "received": "2026-05-17 06:00 UTC",
+      "internal_date": 1778997600000,
+      "briefing_date": "2026-05-17"
+    },
+    {
+      "doc_id": "eval:transit-rail",
+      "doc_type": "briefing_bullet",
+      "message_id": "transit001",
+      "publication": "Civic Transit",
+      "subject": "Civic Transit: All-day regional rail headway drops to 15 min",
+      "text": "Electrified commuter trains running every 15 minutes boosted off-peak ridership by 38 percent.",
+      "received": "2026-05-28 13:00 UTC",
+      "internal_date": 1779973200000,
+      "briefing_date": "2026-05-28"
+    },
+    {
+      "doc_id": "eval:transit-bikes",
+      "doc_type": "briefing_bullet",
+      "message_id": "transit002",
+      "publication": "Civic Transit",
+      "subject": "Civic Transit: Protected bike lanes cut intersection injuries",
+      "text": "Concrete curb-separated cycling corridors lowered downtown collision rates without slowing buses.",
+      "received": "2026-05-13 13:00 UTC",
+      "internal_date": 1778677200000,
+      "briefing_date": "2026-05-13"
+    },
+    {
+      "doc_id": "eval:distractor-ice-coffee",
+      "doc_type": "issue_subject",
+      "message_id": "maple-ice",
+      "publication": "Mapleleaf Coffee",
+      "subject": "Cold brew over crystal ice: summer recipe",
+      "text": "Mapleleaf Coffee: steep coarse beans in cold water overnight and pour over crystal ice.",
+      "received": "2026-05-31 13:00 UTC",
+      "internal_date": 1780232400000,
+      "briefing_date": ""
+    },
+    {
+      "doc_id": "eval:distractor-rust-bike",
+      "doc_type": "briefing_bullet",
+      "message_id": "trail-rust",
+      "publication": "Trailhead Outfitters",
+      "subject": "Preventing chain rust on wet coastal trails",
+      "text": "Wipe mud off bicycle chains and apply wet-weather lube to prevent corrosion and rust.",
+      "received": "2026-05-29 14:00 UTC",
+      "internal_date": 1780063200000,
+      "briefing_date": "2026-05-29"
+    },
+    {
+      "doc_id": "eval:distractor-shell-script",
+      "doc_type": "briefing_bullet",
+      "message_id": "garden-shell",
+      "publication": "Byte Garden",
+      "subject": "Byte Garden #114: Portable POSIX shell patterns",
+      "text": "Defensive shell scripts quote variables and enable pipefail to avoid silent CI bugs.",
+      "received": "2026-05-08 09:00 UTC",
+      "internal_date": 1778230800000,
+      "briefing_date": "2026-05-08"
+    },
+    {
+      "doc_id": "eval:top-story-privacy",
+      "doc_type": "top_story",
+      "message_id": "garden002,sec003",
+      "publication": "Byte Garden, Zero Trust Weekly",
+      "subject": "Web and AI tools tighten privacy defaults",
+      "text": "Web and AI tools tighten privacy defaults — Browser privacy APIs curb cookies while AI agents adopt least-privilege read-only OAuth.",
+      "received": "2026-06-01",
+      "internal_date": 1780302000000,
+      "briefing_date": "2026-06-01"
     }
   ],
   "queries": [
-    {
-      "id": "q-exact-otters",
-      "query": "river otters three rivers",
-      "kind": "lexical",
-      "relevant_doc_ids": ["eval:field-otters"],
-      "note": "Exact entity + phrase lookup"
-    },
-    {
-      "id": "q-exact-forge",
-      "query": "Pixel Forge 4.0 export options",
-      "kind": "lexical",
-      "relevant_doc_ids": ["eval:forge-release"],
-      "note": "Exact product name and version number"
-    },
-    {
-      "id": "q-exact-coffee",
-      "query": "Mapleleaf single-origin beans discount",
-      "kind": "lexical",
-      "relevant_doc_ids": ["eval:maple-coffee"],
-      "note": "Exact brand and SKU match"
-    },
-    {
-      "id": "q-exact-ice",
-      "query": "water ice polar craters",
-      "kind": "lexical",
-      "publication": "Orbit Weekly",
-      "relevant_doc_ids": ["eval:orbit-ice"],
-      "note": "Lexical query with publication filter"
-    },
-    {
-      "id": "q-sem-central-bank",
-      "query": "central bank monetary policy and cpi",
-      "kind": "semantic",
-      "relevant_doc_ids": ["eval:ledger-rates"],
-      "note": "Zero exact keyword overlap with 'Rates hold steady as inflation cools'"
-    },
-    {
-      "id": "q-sem-propulsion",
-      "query": "spacecraft propulsion astronomy mission",
-      "kind": "semantic",
-      "relevant_doc_ids": ["eval:orbit-sails", "eval:orbit-ice", "eval:orbit-launch"],
-      "note": "Conceptual space propulsion match"
-    },
-    {
-      "id": "q-sem-habitat",
-      "query": "wildlife habitat conservation ecology",
-      "kind": "semantic",
-      "relevant_doc_ids": ["eval:field-wetland", "eval:field-otters"],
-      "note": "Zero exact keyword overlap with wetland restoration / otters"
-    },
-    {
-      "id": "q-sem-microcontroller",
-      "query": "microcontrollers programming compiler",
-      "kind": "semantic",
-      "relevant_doc_ids": ["eval:garden-rust", "eval:garden-editor"],
-      "note": "Semantic software/embedded match"
-    },
-    {
-      "id": "q-sem-local-llm",
-      "query": "affordable desktop machine learning compute chips",
-      "kind": "semantic",
-      "relevant_doc_ids": ["eval:garden-gpus"],
-      "note": "Conceptual AI hardware query"
-    },
-    {
-      "id": "q-sem-drought",
-      "query": "agriculture crops rainfall weather",
-      "kind": "semantic",
-      "relevant_doc_ids": ["eval:field-drought", "eval:field-heat"],
-      "note": "Conceptual climate/farming query"
-    },
-    {
-      "id": "q-hybrid-opensource",
-      "query": "opensource ide plugin",
-      "kind": "hybrid",
-      "relevant_doc_ids": ["eval:garden-editor"],
-      "note": "Compound word variation + exact keyword"
-    },
-    {
-      "id": "q-hybrid-privacy",
-      "query": "web tracking cookies standards",
-      "kind": "hybrid",
-      "relevant_doc_ids": ["eval:garden-privacy"],
-      "note": "Combines lexical 'tracking cookies' with semantic web privacy"
-    },
-    {
-      "id": "q-hybrid-savings",
-      "query": "personal savings household spending",
-      "kind": "hybrid",
-      "relevant_doc_ids": ["eval:ledger-budgets"],
-      "note": "Combines 'household spending' with semantic personal finance"
-    },
-    {
-      "id": "q-hybrid-bonds",
-      "query": "fixed income treasury ladders",
-      "kind": "hybrid",
-      "relevant_doc_ids": ["eval:ledger-bonds", "eval:ledger-rates"],
-      "note": "Combines 'treasury ladders' with monetary/finance concept"
-    },
-    {
-      "id": "q-exact-issue-num",
-      "query": "#120 plugin sandboxing",
-      "kind": "lexical",
-      "relevant_doc_ids": ["eval:garden-editor"],
-      "note": "Exact issue number and rare technical phrase"
-    },
-    {
-      "id": "q-exact-amphibian",
-      "query": "amphibian marsh",
-      "kind": "lexical",
-      "relevant_doc_ids": ["eval:field-wetland"],
-      "note": "Rare exact nouns without broad concept anchors"
-    }
+    {"id": "q-exact-otters", "query": "river otters three rivers", "kind": "lexical", "relevant_doc_ids": ["eval:field-otters"], "note": "Exact entity + phrase lookup"},
+    {"id": "q-exact-forge", "query": "Pixel Forge 4.0 export options", "kind": "lexical", "relevant_doc_ids": ["eval:forge-release"], "note": "Exact product name and version number"},
+    {"id": "q-exact-hotfix", "query": "Pixel Forge 4.0.2 SVG gradient", "kind": "lexical", "relevant_doc_ids": ["eval:forge-hotfix"], "note": "Exact patch version & bug phrase"},
+    {"id": "q-exact-coffee", "query": "Mapleleaf single-origin beans discount", "kind": "lexical", "relevant_doc_ids": ["eval:maple-coffee"], "note": "Exact brand and SKU match"},
+    {"id": "q-exact-issue-num", "query": "#120 plugin sandboxing", "kind": "lexical", "relevant_doc_ids": ["eval:garden-editor"], "note": "Exact issue number and rare technical phrase"},
+    {"id": "q-exact-amphibian", "query": "amphibian marsh", "kind": "lexical", "relevant_doc_ids": ["eval:field-wetland"], "note": "Rare exact nouns without broad concept anchors"},
+    {"id": "q-exact-fido2", "query": "FIDO2 hardware passkeys SSO", "kind": "lexical", "relevant_doc_ids": ["eval:sec-passkeys"], "note": "Security acronym lookup"},
+    {"id": "q-exact-dns", "query": "Host headers DNS rebinding localhost", "kind": "lexical", "relevant_doc_ids": ["eval:sec-dns-rebinding"], "note": "Exact security vulnerability term"},
+    {"id": "q-exact-int4", "query": "INT4 quantization 45 tokens per second", "kind": "lexical", "relevant_doc_ids": ["eval:silicon-quant"], "note": "Exact numeric benchmark figure"},
+    {"id": "q-exact-guji", "query": "Ethiopian Guji bergamot", "kind": "lexical", "relevant_doc_ids": ["eval:maple-ethiopia"], "note": "Specific coffee lot name"},
+    {"id": "q-exact-dyneema", "query": "Dyneema 35L alpine packs", "kind": "lexical", "relevant_doc_ids": ["eval:trail-packs"], "note": "Exact product spec"},
+    {"id": "q-exact-sepsis", "query": "15-minute bedside sepsis antibiotics", "kind": "lexical", "relevant_doc_ids": ["eval:med-diagnostics"], "note": "Exact clinical phrase"},
+
+    {"id": "q-sem-central-bank", "query": "central bank monetary policy and cpi", "kind": "semantic", "relevant_doc_ids": ["eval:ledger-rates", "eval:ledger-old-rates"], "note": "Zero exact keyword overlap with 'Rates hold steady as inflation cools'"},
+    {"id": "q-sem-propulsion", "query": "spacecraft propulsion astronomy mission", "kind": "semantic", "relevant_doc_ids": ["eval:orbit-sails", "eval:orbit-ice", "eval:orbit-launch"], "note": "Conceptual space propulsion match"},
+    {"id": "q-sem-habitat", "query": "wildlife habitat conservation ecology", "kind": "semantic", "relevant_doc_ids": ["eval:field-wetland", "eval:field-otters", "eval:field-salmon"], "note": "Zero exact keyword overlap with wetland restoration / otters"},
+    {"id": "q-sem-microcontroller", "query": "microcontrollers programming compiler", "kind": "semantic", "relevant_doc_ids": ["eval:garden-rust", "eval:garden-editor"], "note": "Semantic software/embedded match"},
+    {"id": "q-sem-local-llm", "query": "affordable desktop machine learning compute chips", "kind": "semantic", "relevant_doc_ids": ["eval:garden-gpus", "eval:top-story-ai-chips", "eval:silicon-quant"], "note": "Conceptual AI hardware query"},
+    {"id": "q-sem-drought", "query": "agriculture crops rainfall weather", "kind": "semantic", "relevant_doc_ids": ["eval:field-drought", "eval:field-heat"], "note": "Conceptual climate/farming query"},
+    {"id": "q-sem-jobs", "query": "employment labor market hiring wages", "kind": "semantic", "relevant_doc_ids": ["eval:ledger-payrolls"], "note": "Conceptual labor market query"},
+    {"id": "q-sem-equities", "query": "stocks borrowing cost corporate debt", "kind": "semantic", "relevant_doc_ids": ["eval:ledger-smallcaps"], "note": "Conceptual equity/refinancing query"},
+    {"id": "q-sem-cookies", "query": "online surveillance ad consent web encryption", "kind": "semantic", "relevant_doc_ids": ["eval:garden-privacy", "eval:top-story-privacy", "eval:sec-oauth-scope"], "note": "Conceptual web privacy query"},
+    {"id": "q-sem-space-rockets", "query": "orbital satellite payload rocket economics", "kind": "semantic", "relevant_doc_ids": ["eval:orbit-launch", "eval:orbit-debris"], "note": "Conceptual orbital launch query"},
+    {"id": "q-sem-galaxy", "query": "telescope deep field astronomy stars", "kind": "semantic", "relevant_doc_ids": ["eval:orbit-telescope"], "note": "Conceptual astronomy query"},
+    {"id": "q-sem-promo-gear", "query": "weekend discount deal outdoor jacket shoes", "kind": "semantic", "relevant_doc_ids": ["eval:trail-shells", "eval:maple-coffee"], "note": "Conceptual retail promo query"},
+    {"id": "q-sem-bird-fish", "query": "migrating species river conservation volunteers", "kind": "semantic", "relevant_doc_ids": ["eval:field-salmon", "eval:field-otters", "eval:field-wetland"], "note": "Conceptual aquatic wildlife query"},
+    {"id": "q-sem-dev-sandbox", "query": "developer tools programming code security sandbox", "kind": "semantic", "relevant_doc_ids": ["eval:garden-wasm", "eval:garden-editor", "eval:sec-oauth-scope"], "note": "Conceptual developer sandbox query"},
+
+    {"id": "q-hybrid-opensource", "query": "opensource ide plugin", "kind": "hybrid", "relevant_doc_ids": ["eval:garden-editor"], "note": "Compound word variation + exact keyword"},
+    {"id": "q-hybrid-privacy", "query": "web tracking cookies standards", "kind": "hybrid", "relevant_doc_ids": ["eval:garden-privacy", "eval:top-story-privacy"], "note": "Combines lexical 'tracking cookies' with semantic web privacy"},
+    {"id": "q-hybrid-savings", "query": "personal savings household spending", "kind": "hybrid", "relevant_doc_ids": ["eval:ledger-budgets"], "note": "Combines 'household spending' with semantic personal finance"},
+    {"id": "q-hybrid-bonds", "query": "fixed income treasury ladders", "kind": "hybrid", "relevant_doc_ids": ["eval:ledger-bonds", "eval:ledger-rates"], "note": "Combines 'treasury ladders' with monetary/finance concept"},
+    {"id": "q-hybrid-sqlite", "query": "local database full-text FTS5 WAL", "kind": "hybrid", "relevant_doc_ids": ["eval:garden-sqlite"], "note": "Exact SQLite acronyms + local search concept"},
+    {"id": "q-hybrid-battery", "query": "power grid lithium battery storage", "kind": "hybrid", "relevant_doc_ids": ["eval:grid-batteries"], "note": "Energy storage hybrid query"},
+    {"id": "q-hybrid-heatpump", "query": "cold weather residential heat pumps COP", "kind": "hybrid", "relevant_doc_ids": ["eval:grid-heatpump"], "note": "HVAC efficiency hybrid query"},
+    {"id": "q-hybrid-oauth", "query": "AI agent OAuth MCP read-only permissions", "kind": "hybrid", "relevant_doc_ids": ["eval:sec-oauth-scope", "eval:top-story-privacy"], "note": "Agent security hybrid query"},
+    {"id": "q-hybrid-sleep", "query": "morning daylight circadian sleep health", "kind": "hybrid", "relevant_doc_ids": ["eval:med-sleep"], "note": "Clinical sleep hybrid query"},
+    {"id": "q-hybrid-rail", "query": "commuter train 15 minute ridership", "kind": "hybrid", "relevant_doc_ids": ["eval:transit-rail"], "note": "Transit frequency hybrid query"},
+    {"id": "q-hybrid-bikes", "query": "downtown cycling lanes collision safety", "kind": "hybrid", "relevant_doc_ids": ["eval:transit-bikes"], "note": "Urban cycling hybrid query"},
+    {"id": "q-hybrid-bees", "query": "wildflower meadow bumblebee pollinators", "kind": "hybrid", "relevant_doc_ids": ["eval:field-pollinators"], "note": "Ecology pollinator hybrid query"},
+
+    {"id": "q-filt-orbit-ice", "query": "water ice", "kind": "filtered_hard", "publication": "Orbit Weekly", "relevant_doc_ids": ["eval:orbit-ice"], "note": "Distractor 'cold brew over crystal ice' in Mapleleaf must be excluded by publication filter"},
+    {"id": "q-filt-garden-rust", "query": "rust", "kind": "filtered_hard", "publication": "Byte Garden", "relevant_doc_ids": ["eval:garden-rust"], "note": "Distractor 'chain rust' in Trailhead Outfitters must be excluded"},
+    {"id": "q-filt-trail-shells", "query": "shells", "kind": "filtered_hard", "publication": "Trailhead Outfitters", "relevant_doc_ids": ["eval:trail-shells"], "note": "Distractors 'POSIX shell' & 'satellite shells' must be excluded"},
+    {"id": "q-filt-garden-shell", "query": "shell scripts CI", "kind": "filtered_hard", "publication": "Byte Garden", "relevant_doc_ids": ["eval:distractor-shell-script"], "note": "POSIX shell in Byte Garden vs rain shells in Trailhead"},
+    {"id": "q-filt-recent-rates", "query": "rates inflation central bank", "kind": "filtered_hard", "days": 14, "relevant_doc_ids": ["eval:ledger-rates"], "note": "Winter rate hike archive doc (78 days old) must be excluded by days=14"},
+    {"id": "q-filt-recent-editor", "query": "editor", "kind": "filtered_hard", "publication": "Byte Garden", "days": 14, "relevant_doc_ids": ["eval:garden-editor"], "note": "Early alpha #92 (92 days old) must be excluded by days=14"},
+    {"id": "q-filt-recent-forge", "query": "Pixel Forge", "kind": "filtered_hard", "days": 7, "relevant_doc_ids": ["eval:forge-hotfix", "eval:forge-release"], "note": "Pixel Forge 3.9 (60 days old) must be excluded by days=7"},
+    {"id": "q-filt-grid-solar", "query": "solar", "kind": "filtered_hard", "publication": "Grid & Kilowatt", "relevant_doc_ids": ["eval:grid-solar-curtail"], "note": "Distractor 'solar sails' in Orbit Weekly must be excluded"},
+    {"id": "q-filt-orbit-solar", "query": "solar", "kind": "filtered_hard", "publication": "Orbit Weekly", "relevant_doc_ids": ["eval:orbit-sails"], "note": "Distractor 'solar curtailment' in Grid & Kilowatt must be excluded"},
+    {"id": "q-filt-silicon-2nm", "query": "chip wafers silicon pilot", "kind": "filtered_hard", "publication": "Silicon Dispatch", "relevant_doc_ids": ["eval:silicon-fab"], "note": "Scoped silicon fab vs GPU inference distractor"}
   ]
 }

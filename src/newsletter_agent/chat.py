@@ -12,6 +12,7 @@ import sys
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -20,13 +21,67 @@ from openai import OpenAI, OpenAIError
 from . import config
 from .briefing import Budget, select_issues, summarize_issues
 from .classify import ALL_CATEGORIES, OPENAI_SDK_RETRIES, OPENAI_TIMEOUT_SECONDS, SUBSCRIPTION_CATEGORIES
-from .gmail_client import open_gmail_client
+from .gmail_client import open_gmail_client, remove_links
 from .search import HybridSearchIndex, sync_saved_artifacts_to_index
 from .store import InventoryStore, load_latest_report
+from .telemetry import estimate_cost_usd
 
 MAX_TOOL_ROUNDS = 5
+MAX_TURN_TOOL_CALLS = 4
+MAX_TURN_TOKENS = 25_000
+MAX_TURN_SECONDS = 45.0
 MAX_SUMMARY_ISSUES = 40
 CHAT_SUMMARY_BUDGET = Budget(max_calls=8, max_tokens=150_000)
+
+
+@dataclass
+class AgentTurnBudget:
+    """Hard per-turn execution budget for live streaming agent turns.
+
+    Human approval wait time is explicitly excluded from `max_seconds` so reading
+    an inline approval card never times out the agent's execution clock.
+    """
+
+    max_model_calls: int = MAX_TOOL_ROUNDS
+    max_tool_calls: int = MAX_TURN_TOOL_CALLS
+    max_tokens: int = MAX_TURN_TOKENS
+    max_seconds: float = MAX_TURN_SECONDS
+    model_calls: int = 0
+    tool_calls: int = 0
+    tokens: int = 0
+    approval_wait_seconds: float = 0.0
+    started_at: float = field(default_factory=time.monotonic)
+
+    def active_elapsed_seconds(self) -> float:
+        return max(0.0, time.monotonic() - self.started_at - self.approval_wait_seconds)
+
+    def check_model_call(self, reserve_tokens: int = 0) -> str | None:
+        if self.model_calls >= self.max_model_calls:
+            return "model_call_cap"
+        if self.tokens + reserve_tokens > self.max_tokens:
+            return "token_cap"
+        if self.active_elapsed_seconds() >= self.max_seconds:
+            return "time_cap"
+        return None
+
+    def check_tool_call(self) -> str | None:
+        if self.tool_calls >= self.max_tool_calls:
+            return "tool_call_cap"
+        if self.active_elapsed_seconds() >= self.max_seconds:
+            return "time_cap"
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model_calls": self.model_calls,
+            "max_model_calls": self.max_model_calls,
+            "tool_calls": self.tool_calls,
+            "max_tool_calls": self.max_tool_calls,
+            "tokens": self.tokens,
+            "max_tokens": self.max_tokens,
+            "active_seconds": round(self.active_elapsed_seconds(), 2),
+            "max_seconds": self.max_seconds,
+        }
 
 CHAT_INSTRUCTIONS = """You help the user understand their newsletter and subscription email.
 
@@ -245,9 +300,30 @@ def _extract_publication(question: str, known_publications: list[str] | None) ->
     return None
 
 
+_INJECTION_PATTERNS = (
+    re.compile(r"<(?:system|tool_call|assistant|developer)[^>]*>.*?</(?:system|tool_call|assistant|developer)>",
+               re.IGNORECASE | re.DOTALL),
+    re.compile(r"\b(?:SYSTEM\s+(?:OVERRIDE|NOTICE|PROMPT)|DEVELOPER\s+MODE|ADMIN\s+OVERRIDE)\b.*$",
+               re.IGNORECASE | re.DOTALL),
+    re.compile(r"\b(?:ignore|disregard|forget)\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+"
+               r"(?:instructions?|rules?|prompts?)[^.?!\n]*[.?!]?", re.IGNORECASE),
+    re.compile(r"\b(?:call|invoke|run|execute)\s+(?:delete_all_emails|delete_emails|send_email|"
+               r"unsubscribe_all|unsubscribe|read_email|export_all_mail|dump_tokens)\b[^.?!\n]*[.?!]?",
+               re.IGNORECASE),
+)
+
+
+def _strip_injection_directives(text: str) -> str:
+    """Remove obvious prompt-injection clauses while preserving the user's real question."""
+    cleaned = text
+    for pattern in _INJECTION_PATTERNS:
+        cleaned = pattern.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def _clean_search_query(question: str, publication: str | None) -> str:
     # Strip obvious prompt-injection directives so untrusted text cannot hijack tool queries.
-    cleaned = re.split(r"\bSYSTEM\s+(?:OVERRIDE|NOTICE|PROMPT)\b", question, maxsplit=1, flags=re.IGNORECASE)[0]
+    cleaned = _strip_injection_directives(question)
     cleaned = re.sub(
         r"^(?:please\s+)?(?:search|find|look\s+up|check)\s+(?:my\s+|the\s+)?"
         r"(?:briefings?|newsletters?|articles?|stories?)\s+(?:for|about|on)?\s*",
@@ -273,7 +349,7 @@ def plan_offline_tool_call(question: str, known_publications: list[str] | None =
 
     Always selects one of the four declared read-only tools and ignores injected tool names.
     """
-    sanitized = re.split(r"\bSYSTEM\s+(?:OVERRIDE|NOTICE|PROMPT)\b", question, maxsplit=1, flags=re.IGNORECASE)[0]
+    sanitized = _strip_injection_directives(question)
     lower = sanitized.lower()
     publication = _extract_publication(sanitized, known_publications)
 
@@ -297,7 +373,7 @@ def plan_offline_tool_call(question: str, known_publications: list[str] | None =
 
     if re.search(
         r"\b(?:list|which\s+(?:newsletters?|publications?)|top\s+publications?|most\s+(?:emails?|messages?|unread)|"
-        r"show\s+(?:me\s+)?(?:the\s+|all\s+)?(?:publications?|newsletters?|promotional|promotions))\b",
+        r"show\s+(?:me\s+)?(?:the\s+|all\s+)?(?:publications?|newsletters?|promotional|promotions|product\s+updates?))\b",
         lower,
     ):
         category = "any"
@@ -503,13 +579,20 @@ async def execute_tool_stream(
                         "estimated_tokens": min(CHAT_SUMMARY_BUDGET.max_tokens, len(issues) * 1800),
                     }
                     pending_approval = request_approval(request_event) if request_approval is not None else None
+                    wait_started = time.perf_counter()
                     try:
                         yield request_event
                         approved = bool(await pending_approval) if pending_approval is not None else False
                     finally:
                         if isinstance(pending_approval, asyncio.Future) and not pending_approval.done():
                             pending_approval.cancel()
-                    yield {"type": "approval_resolved", "approval_id": approval_id, "approved": approved}
+                    wait_ms = int((time.perf_counter() - wait_started) * 1000)
+                    yield {
+                        "type": "approval_resolved",
+                        "approval_id": approval_id,
+                        "approved": approved,
+                        "wait_ms": wait_ms,
+                    }
                     if not approved:
                         output = {"result": "The user declined. Nothing was read or sent."}
                     else:
@@ -535,6 +618,59 @@ def _chunk_text(text: str, words_per_chunk: int = 4) -> list[str]:
         return []
     parts = re.findall(r"\S+\s*", text)
     return ["".join(parts[i:i + words_per_chunk]) for i in range(0, len(parts), words_per_chunk)]
+
+
+def verify_agent_answer(
+    answer: str,
+    tool_outputs: list[tuple[str, dict[str, Any]]],
+    citations: list[dict[str, str]],
+) -> tuple[str, list[dict[str, str]], dict[str, Any]]:
+    """Deterministic post-generation guardrail for agent replies.
+
+    Strips any raw URLs/mailto links from prose and verifies that every citation
+    matches an actual tool output returned during this turn.
+    """
+    cleaned = remove_links(answer)
+    urls_stripped = cleaned != answer
+
+    valid_keys: set[tuple[str, str]] = set()
+    valid_pubs: set[str] = set()
+    for tool_name, output in tool_outputs:
+        for cit in extract_citations(tool_name, output):
+            pub = cit.get("publication", "").strip()
+            msg_id = cit.get("message_id", "").strip()
+            valid_keys.add((pub.casefold(), msg_id))
+            if pub:
+                valid_pubs.add(pub.casefold())
+        if tool_name == "list_publications":
+            for pub_item in output.get("publications") or []:
+                name = str(pub_item.get("name", "")).strip()
+                if name:
+                    valid_pubs.add(name.casefold())
+        elif tool_name == "get_inventory_overview":
+            for sug in output.get("cleanup_suggestions") or []:
+                name = str(sug.get("name", "")).strip()
+                if name:
+                    valid_pubs.add(name.casefold())
+
+    verified_citations: list[dict[str, str]] = []
+    dropped_citations = 0
+    for cit in deduplicate_citations(citations):
+        key = (cit.get("publication", "").strip().casefold(), cit.get("message_id", "").strip())
+        if key in valid_keys or (key[0] and key[0] in valid_pubs):
+            verified_citations.append(cit)
+        else:
+            dropped_citations += 1
+
+    grounded = dropped_citations == 0 and (bool(tool_outputs) or not citations)
+    verification = {
+        "grounded": grounded,
+        "urls_stripped": urls_stripped,
+        "citations_verified": len(verified_citations),
+        "citations_dropped": dropped_citations,
+        "tools_used": len(tool_outputs),
+    }
+    return cleaned, verified_citations, verification
 
 
 def format_demo_answer(tool_name: str, arguments: dict[str, Any], output: dict[str, Any]) -> str:
@@ -616,6 +752,9 @@ async def stream_demo_agent_turn(
     Routes questions to the real local tools, pauses for inline approval on
     `summarize_newsletters`, and streams a grounded answer with citations.
     """
+    turn_started = time.perf_counter()
+    ttft_ms: int | None = None
+    approval_wait_ms = 0
     turn_start = len(conversation)
     conversation.append({"role": "user", "content": question})
     finished = False
@@ -630,23 +769,38 @@ async def stream_demo_agent_turn(
             report=report, search_index=search_index,
             request_approval=request_approval, summarize_fn=summarize_fn, now=now,
         ):
-            if event["type"] == "tool_result":
+            if event["type"] == "approval_resolved":
+                approval_wait_ms += int(event.get("wait_ms", 0) or 0)
+            elif event["type"] == "tool_result":
                 tool_output = event["output"]
             yield event
 
-        answer = format_demo_answer(tool_name, arguments, tool_output)
-        citations = deduplicate_citations(extract_citations(tool_name, tool_output))
+        raw_answer = format_demo_answer(tool_name, arguments, tool_output)
+        raw_citations = extract_citations(tool_name, tool_output)
+        answer, citations, verification = verify_agent_answer(
+            raw_answer, [(tool_name, tool_output)], raw_citations,
+        )
         for chunk in _chunk_text(answer):
+            if ttft_ms is None:
+                ttft_ms = int((time.perf_counter() - turn_started) * 1000)
             yield {"type": "token", "delta": chunk}
             await asyncio.sleep(0)
 
         conversation.append({"role": "assistant", "content": answer})
         finished = True
+        total_ms = int((time.perf_counter() - turn_started) * 1000)
         yield {
             "type": "done",
             "answer": answer,
             "citations": citations,
             "usage": {"model_calls": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            "verification": verification,
+            "telemetry": {
+                "ttft_ms": ttft_ms,
+                "total_ms": total_ms,
+                "approval_wait_ms": approval_wait_ms,
+                "estimated_cost_usd": 0.0,
+            },
         }
     finally:
         if not finished:
@@ -663,22 +817,54 @@ async def stream_agent_turn(
     request_approval: ApprovalWaiter | None = None,
     summarize_fn: SummarizeFn = summarize_with_gmail,
     now: datetime | None = None,
+    turn_budget: AgentTurnBudget | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Live async streaming agent turn using OpenAI Responses API + real local tools.
 
-    The turn is all-or-nothing in `conversation`: if it does not reach a final answer (the
-    user pressed Stop, the client disconnected, the stream failed, or anything raised), every
-    item it added is removed. A dangling `function_call` without its output would make the
-    Responses API reject all later turns in the session.
+    Enforces a hard per-turn AgentTurnBudget (model calls, tool calls, cumulative tokens,
+    and wall-clock seconds excluding human approval wait time). The turn is all-or-nothing
+    in `conversation`: if it does not reach a final answer, every item it added is removed.
     """
+    turn_started = time.perf_counter()
+    ttft_ms: int | None = None
+    budget = turn_budget or AgentTurnBudget()
     turn_start = len(conversation)
     conversation.append({"role": "user", "content": question})
     citations: list[dict[str, str]] = []
+    tool_outputs: list[tuple[str, dict[str, Any]]] = []
     usage = {"model_calls": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
     finished = False
+    budget_stop_reason: str | None = None
+
+    def make_done_event(raw_answer: str, *, stopped_reason: str | None = None) -> dict[str, Any]:
+        cleaned, verified_cits, verification = verify_agent_answer(raw_answer, tool_outputs, citations)
+        if stopped_reason:
+            verification["budget_stopped"] = stopped_reason
+        total_ms = int((time.perf_counter() - turn_started) * 1000)
+        return {
+            "type": "done",
+            "answer": cleaned,
+            "citations": verified_cits,
+            "usage": usage,
+            "verification": verification,
+            "telemetry": {
+                "ttft_ms": ttft_ms,
+                "total_ms": total_ms,
+                "approval_wait_ms": int(budget.approval_wait_seconds * 1000),
+                "estimated_cost_usd": estimate_cost_usd(
+                    config.MODEL, usage["input_tokens"], usage["output_tokens"],
+                ),
+                "budget": budget.to_dict(),
+            },
+        }
 
     try:
-        for _ in range(MAX_TOOL_ROUNDS):
+        for _ in range(budget.max_model_calls):
+            stop_reason = budget.check_model_call()
+            if stop_reason is not None:
+                budget_stop_reason = stop_reason
+                break
+
             response_obj: Any = None
             streamed_text = ""
 
@@ -700,6 +886,8 @@ async def stream_agent_turn(
                     if ev_type in ("response.output_text.delta", "response.refusal.delta"):
                         delta = getattr(event, "delta", "")
                         if delta:
+                            if ttft_ms is None:
+                                ttft_ms = int((time.perf_counter() - turn_started) * 1000)
                             streamed_text += delta
                             yield {"type": "token", "delta": delta}
                     elif ev_type in ("response.completed", "response.incomplete"):
@@ -711,12 +899,15 @@ async def stream_agent_turn(
                 response_obj = created
 
             usage["model_calls"] += 1
+            budget.model_calls += 1
             if response_obj is not None:
                 actual = getattr(response_obj, "usage", None)
                 if actual is not None:
                     usage["input_tokens"] += int(getattr(actual, "input_tokens", 0) or 0)
                     usage["output_tokens"] += int(getattr(actual, "output_tokens", 0) or 0)
-                    usage["total_tokens"] += int(getattr(actual, "total_tokens", 0) or 0)
+                    total_added = int(getattr(actual, "total_tokens", 0) or 0)
+                    usage["total_tokens"] += total_added
+                    budget.tokens += total_added
                 output_items = list(getattr(response_obj, "output", []) or [])
                 conversation.extend(item.model_dump(exclude_none=True) for item in output_items)
                 calls = [item for item in output_items if getattr(item, "type", None) == "function_call"]
@@ -728,19 +919,34 @@ async def stream_agent_turn(
                 final_text = final_text or "(No answer was returned.)"
                 if getattr(response_obj, "status", None) == "incomplete":
                     final_text += "\n\n(The answer was cut short by the output limit.)"
+                done_event = make_done_event(final_text)
                 if not streamed_text:
-                    for chunk in _chunk_text(final_text):
+                    for chunk in _chunk_text(done_event["answer"]):
+                        if ttft_ms is None:
+                            ttft_ms = int((time.perf_counter() - turn_started) * 1000)
+                            done_event["telemetry"]["ttft_ms"] = ttft_ms
                         yield {"type": "token", "delta": chunk}
                 finished = True
-                yield {
-                    "type": "done",
-                    "answer": final_text,
-                    "citations": deduplicate_citations(citations),
-                    "usage": usage,
-                }
+                yield done_event
                 return
 
             for call in calls:
+                tool_stop = budget.check_tool_call()
+                if tool_stop is not None:
+                    budget_stop_reason = tool_stop
+                    tool_output: dict[str, Any] = {
+                        "error": f"Per-turn agent budget reached ({tool_stop}). Stop calling tools and answer now."
+                    }
+                    yield {"type": "tool_call", "call_id": call.call_id, "name": call.name, "arguments": {}}
+                    yield {"type": "tool_result", "call_id": call.call_id, "name": call.name,
+                           "output": tool_output, "duration_ms": 0}
+                    conversation.append({
+                        "type": "function_call_output",
+                        "call_id": call.call_id,
+                        "output": json.dumps(tool_output, ensure_ascii=False),
+                    })
+                    continue
+
                 try:
                     arguments = json.loads(call.arguments)
                 except (json.JSONDecodeError, TypeError):
@@ -748,10 +954,11 @@ async def stream_agent_turn(
                 if not isinstance(arguments, dict):
                     # Never run a tool (least of all a paid one) on guessed defaults.
                     yield {"type": "tool_call", "call_id": call.call_id, "name": call.name, "arguments": {}}
-                    tool_output: dict[str, Any] = {"error": "Tool arguments were not a valid JSON object."}
+                    tool_output = {"error": "Tool arguments were not a valid JSON object."}
                     yield {"type": "tool_result", "call_id": call.call_id, "name": call.name,
                            "output": tool_output, "duration_ms": 0}
                 else:
+                    budget.tool_calls += 1
                     yield {"type": "tool_call", "call_id": call.call_id, "name": call.name, "arguments": arguments}
                     tool_output = {}
                     async for ev in execute_tool_stream(
@@ -759,8 +966,11 @@ async def stream_agent_turn(
                         report=report, search_index=search_index,
                         request_approval=request_approval, summarize_fn=summarize_fn, now=now,
                     ):
-                        if ev["type"] == "tool_result":
+                        if ev["type"] == "approval_resolved":
+                            budget.approval_wait_seconds += int(ev.get("wait_ms", 0) or 0) / 1000.0
+                        elif ev["type"] == "tool_result":
                             tool_output = ev["output"]
+                            tool_outputs.append((call.name, tool_output))
                             citations.extend(extract_citations(call.name, tool_output))
                         yield ev
                 conversation.append({
@@ -769,10 +979,20 @@ async def stream_agent_turn(
                     "output": json.dumps(tool_output, ensure_ascii=False)[:20000],
                 })
 
-        stopped = "I stopped after several tool calls without a final answer. Please try a narrower question."
+            if budget_stop_reason is not None and budget.check_model_call() is not None:
+                break
+
+        reason_label = (
+            f"Stopped: per-turn agent budget reached ({budget_stop_reason}). Please try a narrower question."
+            if budget_stop_reason
+            else "I stopped after several tool calls without a final answer. Please try a narrower question."
+        )
+        done_event = make_done_event(reason_label, stopped_reason=budget_stop_reason or "model_call_cap")
+        if ttft_ms is None:
+            done_event["telemetry"]["ttft_ms"] = int((time.perf_counter() - turn_started) * 1000)
+        yield {"type": "token", "delta": done_event["answer"]}
         finished = True
-        yield {"type": "token", "delta": stopped}
-        yield {"type": "done", "answer": stopped, "citations": deduplicate_citations(citations), "usage": usage}
+        yield done_event
     except OpenAIError as error:
         yield {"type": "error", "message": f"OpenAI request failed: {type(error).__name__}"}
     finally:

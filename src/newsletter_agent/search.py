@@ -315,9 +315,9 @@ def resolve_embedder(
     if client_factory is None:
         if not config.has_api_key():
             return OfflineEmbedder()
-        from .classify import make_openai_client
+        from .classify import make_sync_openai_client
 
-        client_factory = make_openai_client
+        client_factory = make_sync_openai_client
     return OpenAIEmbedder(client_factory())
 
 
