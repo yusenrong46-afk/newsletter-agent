@@ -132,7 +132,7 @@ def test_tool_loop_is_capped():
     call = item(type="function_call", call_id="c", name="get_inventory_overview", arguments="{}")
     client = ScriptedClient([SimpleNamespace(output=[call], output_text="")])
     answer = chat.answer_question(client, [], REPORT)
-    assert "stopped after several tool calls" in answer
+    assert "budget reached (model_call_cap)" in answer
     assert len(client.requests) == chat.MAX_TOOL_ROUNDS
 
 

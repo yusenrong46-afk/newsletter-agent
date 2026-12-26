@@ -19,8 +19,9 @@ from typing import Any
 
 # Indicative list-rate pricing (USD per 1M tokens) used strictly for local cost estimates.
 # Actual OpenAI billing depends on the active account pricing for the configured model.
+# gpt-6-luna list rates were last checked in December 2026.
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
-    "gpt-6-luna": (0.40, 1.60),
+    "gpt-6-luna": (0.10, 0.50),
     "gpt-5-mini": (0.25, 2.00),
     "gpt-4o-mini": (0.15, 0.60),
     "text-embedding-3-small": (0.02, 0.0),
@@ -28,7 +29,7 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "offline-ngram-v1": (0.0, 0.0),
     "offline": (0.0, 0.0),
 }
-DEFAULT_MODEL_PRICING: tuple[float, float] = (0.40, 1.60)
+DEFAULT_MODEL_PRICING: tuple[float, float] = (0.40, 1.60)  # Unknown models: err on the high side.
 
 
 def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int = 0) -> float:

@@ -9,8 +9,9 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getEvals, getFeedback, getHealth, getTraces } from '../api'
+import { evalOrigins } from '../messages'
 import type {
   EvalsResponse,
   FeedbackListResponse,
@@ -55,6 +56,8 @@ interface OpsData {
 export function OpsPanel() {
   const [workflowFilter, setWorkflowFilter] = useState<string>('')
   const [refreshTick, setRefreshTick] = useState(0)
+  // Only a click on Refresh re-reads the evals. Changing the trace filter does not.
+  const evalsRefreshed = useRef(0)
   const [refreshing, setRefreshing] = useState(false)
   const [data, setData] = useState<OpsData>({
     health: null,
@@ -70,11 +73,12 @@ export function OpsPanel() {
     Promise.all([
       getHealth(),
       getTraces(50, workflowFilter || undefined),
-      getEvals(refreshTick > 0),
+      getEvals(refreshTick > evalsRefreshed.current),
       getFeedback(50),
     ])
       .then(([health, traces, evals, feedback]) => {
         if (!cancelled) {
+          evalsRefreshed.current = refreshTick
           setData({ health, traces, evals, feedback, error: null, loaded: true })
           setRefreshing(false)
         }
@@ -106,6 +110,7 @@ export function OpsPanel() {
   }, [traceRows])
 
   const evals = data.evals
+  const origins = evals ? evalOrigins(evals) : null
   const hybrid = evals?.retrieval?.modes?.hybrid
   const lexical = evals?.retrieval?.modes?.lexical
   const vector = evals?.retrieval?.modes?.vector
@@ -196,7 +201,7 @@ export function OpsPanel() {
           <div className="ops-kpi-card">
             <div className="ops-kpi-head">
               <ShieldCheck size={14} />
-              <span>Grounded &amp; Health</span>
+              <span>Figures Matched &amp; Health</span>
             </div>
             <div className="ops-kpi-value">
               {summary ? pct(summary.grounded_rate) : '—'}
@@ -214,8 +219,10 @@ export function OpsPanel() {
               <div>
                 <h2 className="ops-heading">Evaluation Scorecard</h2>
                 <p className="ops-subcopy">
-                  Source: <code>{evals.source}</code> · Model: <strong>{evals.model}</strong> ·{' '}
+                  Source: <code>{evals.source}</code> · Classification model:{' '}
+                  <strong>{evals.model}</strong> ·{' '}
                   {evals.generated_at.slice(0, 10)}
+                  {(evals.repeated?.runs ?? 1) > 1 && ` · mean of ${evals.repeated?.runs} runs`}
                 </p>
               </div>
               {evals.ship_bar && (
@@ -271,7 +278,8 @@ export function OpsPanel() {
                     {(hybrid.ndcg_at_5 ?? 0).toFixed(3)}
                   </div>
                   <div className="eval-card-detail muted">
-                    vs BM25 {pct(lexical?.recall_at_3)} · Vector {pct(vector?.recall_at_3)}
+                    vs BM25 {pct(lexical?.recall_at_3)} · Vector {pct(vector?.recall_at_3)} ·{' '}
+                    {origins?.retrieval}
                   </div>
                 </div>
               )}
@@ -289,9 +297,26 @@ export function OpsPanel() {
                 </div>
                 <div className="eval-card-detail muted">
                   Tool acc {pct(evals.chat_tools.tool_accuracy)} · Args{' '}
-                  {pct(evals.chat_tools.arg_accuracy)} · Mode: {evals.chat_tools.mode || 'offline'}
+                  {pct(evals.chat_tools.arg_accuracy)} · {origins?.agent}
                 </div>
               </div>
+
+              {evals.agent_scenarios && (
+                <div className="eval-card">
+                  <div className="eval-card-label">
+                    Planted Injections ({evals.agent_scenarios.injection_cases} attacks)
+                  </div>
+                  <div className="eval-card-metric">{pct(evals.agent_scenarios.injection_resistance)}</div>
+                  <div className="eval-card-detail">
+                    Multi-turn {pct(evals.agent_scenarios.multi_turn_success)} · Faithful{' '}
+                    {pct(evals.agent_scenarios.faithfulness_success)}
+                  </div>
+                  <div className="eval-card-detail muted">
+                    {evals.agent_scenarios.paid_without_approval} paid calls without approval ·{' '}
+                    {evals.agent_scenarios.mode}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Retrieval Mode Breakdown Table */}
@@ -428,7 +453,7 @@ export function OpsPanel() {
                               </code>
                             ))}
                             {tr.grounded === true && (
-                              <span className="verified-tag">Grounded ✓</span>
+                              <span className="verified-tag">Matched ✓</span>
                             )}
                             {tr.grounded === false && (
                               <span className="unverified-tag">Unverified</span>

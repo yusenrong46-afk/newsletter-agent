@@ -296,6 +296,19 @@ class Outcomes:
     not_candidate_senders: Counter
 
 
+def effective_category(model_category: str, override: dict | None) -> tuple[str, bool]:
+    """The category after a user override, and whether the override applied.
+
+    An override says what a *publication* is, so it only relabels mail that was already counted as
+    a subscription. A sender's receipts, alerts and personal mail keep their own label; otherwise
+    marking a shop as "editorial" would make its order receipts eligible for the briefing.
+    """
+    category = (override or {}).get("category")
+    if category in ALL_CATEGORIES and model_category in SUBSCRIPTION_CATEGORIES:
+        return str(category), True
+    return model_category, False
+
+
 def collect_outcomes(run: InventoryRun, overrides: dict[str, dict] | None = None) -> Outcomes:
     state, classifications = run.state, run.store.classifications
     override_map = overrides if overrides is not None else run.store.list_overrides()
@@ -322,14 +335,10 @@ def collect_outcomes(run: InventoryRun, overrides: dict[str, dict] | None = None
         result = classifications.get(classification_cache_key(record["id"], body_policy(decision)))
         if result:
             gkey = group_key(record)
-            ov = override_map.get(gkey)
             effective = dict(result)
             effective["model_classification"] = result["classification"]
-            if ov and ov.get("category") in ALL_CATEGORIES:
-                effective["classification"] = ov["category"]
-                effective["overridden"] = True
-            else:
-                effective["overridden"] = False
+            effective["classification"], effective["overridden"] = effective_category(
+                result["classification"], override_map.get(gkey))
             classified.append({"record": record, "result": effective, "unread": is_unread(run, record)})
         elif record["id"] in state.unresolved:
             unresolved.append(
@@ -410,6 +419,7 @@ def build_report(run: InventoryRun) -> dict:
         "category_breakdown": categories,
         "publications_observed": observed,
         "publications_provisional": provisional,
+        "publications_hidden": hidden_publications(classified, overrides),
         "possible_duplicates": find_possible_duplicates(groups),
         "cleanup_advice": cleanup_advice(groups, unread_flags_fresh=run.unread_ids is not None),
         "unresolved": outcomes.unresolved,
@@ -445,6 +455,33 @@ def build_report(run: InventoryRun) -> dict:
     }
 
 
+def with_current_overrides(report: dict, overrides: dict[str, dict]) -> dict:
+    """A saved report as it should look under today's overrides.
+
+    A report is saved with the overrides of its day already applied, so an empty override table
+    still means work to do when the user has since reset one.
+    """
+    groups = report.get("publications_observed", []) + report.get("publications_provisional", [])
+    baked_in = (any(message.get("overridden") for message in report.get("messages", []))
+                or any(group.get("overridden") or group.get("muted") for group in groups))
+    return apply_overrides_to_report(report, overrides) if overrides or baked_in else report
+
+
+def hidden_publications(classified: list[dict], overrides: dict[str, dict]) -> list[dict]:
+    """Publications the user moved out of the subscription categories, so the choice can be undone."""
+    hidden: dict[str, list[dict]] = defaultdict(list)
+    for message in classified:
+        if message["result"].get("overridden") and message["result"]["classification"] not in SUBSCRIPTION_CATEGORIES:
+            hidden[group_key(message["record"])].append(message)
+    return sorted(({
+        "group_key": key,
+        "name": most_common(m["result"]["publication_name"] for m in messages)
+        or parseaddr(messages[0]["record"]["from"])[0] or sender_address(messages[0]["record"]),
+        "category": overrides[key]["category"],
+        "received_count": len(messages),
+    } for key, messages in hidden.items()), key=lambda item: (item["name"].casefold(), item["group_key"]))
+
+
 def apply_overrides_to_report(report: dict, overrides: dict[str, dict]) -> dict:
     """Deterministically recompute report groups, counts, cleanup advice, and reconciliation for user overrides.
 
@@ -463,18 +500,15 @@ def apply_overrides_to_report(report: dict, overrides: dict[str, dict]) -> dict:
         else None
     )
 
+    keys_without_header_flag = {
+        str(msg["group_key"]) for msg in report.get("messages", []) if "has_list_unsubscribe" not in msg}
+
     updated_messages: list[dict] = []
     classified: list[dict] = []
     for msg in report.get("messages", []):
         gkey = str(msg["group_key"])
         base_cat = str(msg.get("model_classification") or msg["classification"])
-        ov = overrides.get(gkey)
-        if ov and ov.get("category") in ALL_CATEGORIES:
-            effective_cat = str(ov["category"])
-            is_overridden = True
-        else:
-            effective_cat = base_cat
-            is_overridden = False
+        effective_cat, is_overridden = effective_category(base_cat, overrides.get(gkey))
 
         fallback_unsub = prior_groups.get(gkey, {}).get("has_unsubscribe_header", False)
         has_unsub = bool(msg.get("has_list_unsubscribe", fallback_unsub))
@@ -483,7 +517,6 @@ def apply_overrides_to_report(report: dict, overrides: dict[str, dict]) -> dict:
             "classification": effective_cat,
             "model_classification": base_cat,
             "overridden": is_overridden,
-            "has_list_unsubscribe": has_unsub,
         }
         updated_messages.append(new_msg)
         classified.append({
@@ -511,6 +544,12 @@ def apply_overrides_to_report(report: dict, overrides: dict[str, dict]) -> dict:
     categories = {name: 0 for name in ALL_CATEGORIES}
     categories.update(Counter(m["result"]["classification"] for m in classified))
     groups = build_groups(classified, zone, window, overrides=overrides)
+    for group in groups:
+        # Reports saved before v4 lack the per-message unsubscribe flag that decides this status,
+        # so keep what the original run decided instead of guessing from a group-level flag.
+        prior = prior_groups.get(group["group_key"])
+        if prior and group["group_key"] in keys_without_header_flag:
+            group["status"], group["provisional_reason"] = prior["status"], prior.get("provisional_reason")
     observed = [group for group in groups if group["status"] == "observed"]
     provisional = [group for group in groups if group["status"] == "provisional"]
     subscription_messages = [m for m in classified if m["result"]["classification"] in SUBSCRIPTION_CATEGORIES]
@@ -529,6 +568,7 @@ def apply_overrides_to_report(report: dict, overrides: dict[str, dict]) -> dict:
         "category_breakdown": categories,
         "publications_observed": observed,
         "publications_provisional": provisional,
+        "publications_hidden": hidden_publications(classified, overrides),
         "possible_duplicates": find_possible_duplicates(groups),
         "cleanup_advice": cleanup_advice(groups, unread_flags_fresh=unread_fresh),
         "messages": updated_messages,

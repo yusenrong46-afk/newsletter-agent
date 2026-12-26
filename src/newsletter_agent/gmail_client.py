@@ -246,6 +246,16 @@ def sender_address(record: dict) -> str:
     return parseaddr(record["from"])[1].lower() or record["from"].lower() or "unknown"
 
 
+_MARKDOWN_LINK = re.compile(r"\[([^\[\]\n]*)\]\(\s*[^()\s]+(?:\s+[\"'][^\"'\n]*[\"'])?\s*\)")
+_LINK = re.compile(
+    r"(?<![a-z0-9+.-])(?:"
+    r"[a-z][a-z0-9+.-]{1,15}://\S+"  # https, ftp, and defanged forms such as hxxps
+    r"|(?:mailto|tel|sms|javascript|data|vbscript):[^\s]+"
+    r"|www\.\S+"
+    r"|(?:[a-z0-9-]+\.)+[a-z]{2,24}(?::\d{1,5})?/\S*"  # a bare domain with a path: evil.example/verify
+    r")", re.IGNORECASE)
+
+
 def remove_links(text: str) -> str:
-    """Links add cost, and many are personalized tracking URLs."""
-    return re.sub(r"(https?://|www\.)\S+", "[link]", text)
+    """Links add cost, and many are personalized tracking URLs. Any scheme counts, in any letter case."""
+    return _LINK.sub("[link]", _MARKDOWN_LINK.sub(r"\1 [link]", text))

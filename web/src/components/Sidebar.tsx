@@ -62,6 +62,7 @@ export function Sidebar({
   const [filter, setFilter] = useState('')
   const [editingKey, setEditingKey] = useState<string | null>(null)
   const [savingKey, setSavingKey] = useState<string | null>(null)
+  const [saveError, setSaveError] = useState<string | null>(null)
   const [bulletRatings, setBulletRatings] = useState<Record<string, 1 | -1>>({})
 
   const handleOverride = async (payload: {
@@ -71,9 +72,12 @@ export function Sidebar({
     reset?: boolean
   }) => {
     setSavingKey(payload.group_key)
+    setSaveError(null)
     try {
       await onSaveOverride(payload)
       if (payload.reset) setEditingKey(null)
+    } catch (err: unknown) {
+      setSaveError(err instanceof Error ? err.message : 'The change was not saved.')
     } finally {
       setSavingKey(null)
     }
@@ -106,6 +110,7 @@ export function Sidebar({
     )
   }, [publications, filter])
 
+  const hiddenPublications = report?.publications_hidden || []
   const suggestions = report?.cleanup_advice?.suggestions || []
   const counts = report?.counts
   const unreadPct =
@@ -193,6 +198,12 @@ export function Sidebar({
                 aria-label="Filter publications"
               />
             </div>
+
+            {saveError && (
+              <p className="override-error" role="alert">
+                Not saved: {saveError}
+              </p>
+            )}
 
             {filteredPublications.length === 0 ? (
               <p className="empty-hint">
@@ -322,6 +333,35 @@ export function Sidebar({
                   )
                 })}
               </ul>
+            )}
+
+            {hiddenPublications.length > 0 && (
+              <div className="hidden-pubs">
+                <h3 className="hidden-pubs-title">Hidden by you ({hiddenPublications.length})</h3>
+                <ul className="pub-list">
+                  {hiddenPublications.map((pub) => (
+                    <li key={pub.group_key} className="pub-item muted-pub">
+                      <div className="pub-header">
+                        <span className="pub-name">{pub.name}</span>
+                        <span className="pill">{CATEGORY_LABEL[pub.category] || pub.category}</span>
+                      </div>
+                      <div className="pub-meta">
+                        <span>{pub.received_count} messages moved out of your publications</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ghost-action"
+                        disabled={savingKey === pub.group_key}
+                        aria-label={`Restore ${pub.name}`}
+                        onClick={() => void handleOverride({ group_key: pub.group_key, reset: true })}
+                      >
+                        <RotateCcw size={12} />
+                        <span>Restore</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
           </div>
         )}

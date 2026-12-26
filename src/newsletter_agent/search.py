@@ -14,6 +14,7 @@ stand-in based on hashed word tokens, character n-grams, and topic clusters.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -319,6 +320,31 @@ def resolve_embedder(
 
         client_factory = make_sync_openai_client
     return OpenAIEmbedder(client_factory())
+
+
+class PreparedQueryEmbedder:
+    """A query vector computed earlier, so the search itself does no network I/O."""
+
+    def __init__(self, model_name: str, dimensions: int, vector: list[float]):
+        self.model_name = model_name
+        self.dimensions = dimensions
+        self._vector = vector
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        return [self._vector for _ in texts]
+
+
+async def prepare_query_embedder(embedder: Embedder, query: str) -> Embedder:
+    """Embed the query off the event loop. If OpenAI fails, keyword search still answers."""
+    if isinstance(embedder, OfflineEmbedder):
+        return embedder
+    from openai import OpenAIError
+
+    try:
+        vectors = await asyncio.to_thread(embedder.embed, [query.strip()])
+    except OpenAIError:
+        return OfflineEmbedder()
+    return PreparedQueryEmbedder(embedder.model_name, embedder.dimensions, vectors[0])
 
 
 def resolve_query_embedder(

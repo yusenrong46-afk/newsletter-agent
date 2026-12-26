@@ -6,5 +6,9 @@ services:
     dockerfilePath: ./Dockerfile
     healthCheckPath: /healthz
     envVars:
+      # Render serves onrender.com through Cloudflare, which sets this header itself on every request.
+      # Check it on your own service: a request with a forged value should log the real address.
+      - key: NEWSLETTER_AGENT_CLIENT_IP_HEADER
+        value: cf-connecting-ip
       - key: NEWSLETTER_AGENT_JSON_LOGS
         value: "1"

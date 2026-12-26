@@ -1556,7 +1556,7 @@ button {
 
 .eval-card-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 10px;
 }
 
@@ -1875,4 +1875,20 @@ button {
   .health-pill {
     display: none;
   }
+}
+
+.override-error {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: var(--warn);
+}
+
+.hidden-pubs {
+  margin-top: 16px;
+}
+
+.hidden-pubs-title {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
 }

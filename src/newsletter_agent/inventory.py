@@ -58,7 +58,6 @@ def finish_run(run: InventoryRun, demo: bool = False) -> dict:
               else ("budget_stopped" if run.budget_exhausted
                     else ("cancelled" if run.interrupted else "error")))
     )
-    usage = report.get("usage", {})
     trace = TraceRecord(
         workflow="inventory",
         mode="demo" if demo else "live",
@@ -66,8 +65,8 @@ def finish_run(run: InventoryRun, demo: bool = False) -> dict:
         model="offline-demo" if demo else MODEL,
         total_ms=total_ms,
         model_calls=int(run.model_calls_this_run),
-        input_tokens=int(usage.get("input_tokens", 0) or 0),
-        output_tokens=int(usage.get("output_tokens", 0) or 0),
+        input_tokens=int(run.input_tokens_this_run),
+        output_tokens=int(run.output_tokens_this_run),
         total_tokens=int(run.tokens_this_run),
         cache_hits=int(run.metadata_from_cache + run.classified_from_cache),
         cache_misses=int(run.metadata_fetched + run.classified_now),

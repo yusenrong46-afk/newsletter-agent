@@ -76,6 +76,8 @@ class InventoryRun:
     calls_without_usage: int = 0
     model_calls_this_run: int = 0
     tokens_this_run: int = 0
+    input_tokens_this_run: int = 0
+    output_tokens_this_run: int = 0
     unread_ids: set | None = None
     unread_observed_at: str | None = None
     preflight: dict | None = None
@@ -171,6 +173,12 @@ async def scan_mailbox(run: InventoryRun, gmail: GmailMcpClient):
                     records = await gather_in_order(
                         chunk, lambda chunk_id: fetch_metadata_or_error(run, gmail, chunk_id))
                     fetched.update(zip(chunk, records, strict=True))
+                    # Write only now that every read has returned. SQLite takes its write lock at the
+                    # first write, so caching inside the reads would block the UI for as long as Gmail took.
+                    for fetched_record in records:
+                        if isinstance(fetched_record, dict) and fetched_record["id"] not in store.metadata:
+                            store.metadata[fetched_record["id"]] = fetched_record
+                    store.save_metadata()
                 record = fetched[message_id]
                 if isinstance(record, GmailToolError):
                     # Raised in listing order: every ID before it still counts, as with one-at-a-time reads.
@@ -227,8 +235,8 @@ async def fetch_metadata_or_error(run: InventoryRun, gmail: GmailMcpClient, mess
 async def fetch_metadata(run: InventoryRun, gmail: GmailMcpClient, message_id: str) -> dict | None:
     """The header record from the cache or Gmail; None if Gmail no longer has the message.
 
-    This only touches the cache and counters. The caller records "unavailable" when it
-    counts the ID, because several of these run at once and the run may stop before then.
+    This only reads the cache and updates counters. The caller saves the record and records
+    "unavailable", because several of these run at once and the run may stop before then.
     """
     cached = run.store.metadata.get(message_id)
     if cached:
@@ -241,7 +249,6 @@ async def fetch_metadata(run: InventoryRun, gmail: GmailMcpClient, message_id: s
             raise
         return None
     record = make_message_record(raw)
-    run.store.metadata[message_id] = record
     run.metadata_fetched += 1
     return record
 

@@ -18,6 +18,7 @@ renamed to *.migrated and kept as a backup.
 import hashlib
 import json
 import os
+import secrets
 import sqlite3
 import sys
 import uuid
@@ -38,6 +39,19 @@ BUSY_TIMEOUT_SECONDS = 30
 TABLES = ("metadata", "classifications", "kv")
 SEARCH_TABLES = ("search_docs", "search_fts", "search_embeddings")
 OPS_TABLES = ("traces", "user_overrides", "user_feedback")
+EXPORT_SALT_NAME = "feedback_export_salt"
+# Feedback context is an allow-list. These values are fixed words, so they are safe to export as they are.
+OPERATIONAL_CONTEXT_VALUES: dict[str, frozenset[str]] = {
+    "mode": frozenset({"demo", "live", "hybrid", "lexical", "vector"}),
+    "tools": frozenset({
+        "get_inventory_overview", "list_publications", "search_briefings", "summarize_newsletters"}),
+    "category": frozenset({
+        "editorial_newsletter", "promotional_subscription", "product_update", "transactional",
+        "personal_or_other", "uncertain"}),
+}
+OPERATIONAL_CONTEXT_NUMBERS = ("grounded", "rank", "score", "received", "unread")
+# These can identify a person or a sender. They are kept locally and replaced by tokens in an export.
+IDENTIFYING_CONTEXT_KEYS = ("publication", "group_key", "sender", "subject", "query", "message_id", "doc_id", "note")
 IN_USE = "Another newsletter-agent run is using this data. Try again when it finishes."
 
 SCHEMA = """
@@ -193,7 +207,250 @@ def sqlite_error_code(error: sqlite3.Error) -> int:
     return (getattr(error, "sqlite_errorcode", 0) or 0) & 0xFF
 
 
-class InventoryStore:
+class FeedbackStore:
+    """User overrides and feedback over one SQLite connection.
+
+    `InventoryStore` uses it on the user's own database. The hosted demo gives every visitor a
+    private in-memory copy, so one visitor never sees or undoes another's choices.
+    """
+
+    _connection: sqlite3.Connection
+
+    # --- Human-in-the-loop overrides (v4) -------------------------------------------
+
+    def list_overrides(self) -> dict[str, dict[str, Any]]:
+        rows = self._connection.execute(
+            "SELECT group_key, category, muted, note, updated_at FROM user_overrides ORDER BY updated_at DESC"
+        ).fetchall()
+        return {
+            row[0]: {
+                "group_key": row[0],
+                "category": row[1],
+                "muted": bool(row[2]),
+                "note": row[3],
+                "updated_at": row[4],
+            }
+            for row in rows
+        }
+
+    def set_override(
+        self,
+        group_key: str,
+        *,
+        category: str | None = None,
+        muted: bool = False,
+        note: str = "",
+    ) -> dict[str, Any] | None:
+        key = group_key.strip()[:240]
+        if not key:
+            raise ValueError("group_key must not be empty.")
+        clean_note = note.strip()[:240]
+        if category is None and not muted and not clean_note:
+            self.delete_override(key)
+            return None
+        updated_at = datetime.now(UTC).isoformat(timespec="seconds")
+        self._connection.execute(
+            """
+            INSERT OR REPLACE INTO user_overrides (group_key, category, muted, note, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (key, category, int(bool(muted)), clean_note, updated_at),
+        )
+        self._connection.commit()
+        return {
+            "group_key": key,
+            "category": category,
+            "muted": bool(muted),
+            "note": clean_note,
+            "updated_at": updated_at,
+        }
+
+    def delete_override(self, group_key: str) -> bool:
+        cursor = self._connection.execute(
+            "DELETE FROM user_overrides WHERE group_key = ?", (group_key.strip()[:240],))
+        self._connection.commit()
+        return cursor.rowcount > 0
+
+    # --- User feedback & anonymized eval export (v4) --------------------------------
+
+    VALID_FEEDBACK_TARGETS = frozenset({"chat_turn", "search_hit", "briefing_bullet", "publication"})
+    VALID_FEEDBACK_TAGS = frozenset({
+        "", "helpful", "wrong_category", "unsupported_bullet", "poor_retrieval",
+        "bad_tool_choice", "hallucination", "too_verbose", "missing_citation",
+    })
+
+    @staticmethod
+    def _sanitize_feedback_context(context: dict[str, Any] | None) -> dict[str, Any]:
+        """Keep only known fields. An unknown field is dropped, because it could hold email text."""
+        if not isinstance(context, dict):
+            return {}
+        clean = FeedbackStore._operational_context(context)
+        for key in IDENTIFYING_CONTEXT_KEYS:
+            value = context.get(key)
+            if isinstance(value, str) and value.strip():
+                clean[key] = " ".join(value.split())[:200]
+        return clean
+
+    @staticmethod
+    def _operational_context(context: dict[str, Any]) -> dict[str, Any]:
+        """The fields that describe what the app did, never what an email or the user said."""
+        clean: dict[str, Any] = {}
+        for key, allowed in OPERATIONAL_CONTEXT_VALUES.items():
+            value = context.get(key)
+            if isinstance(value, str) and value in allowed:
+                clean[key] = value
+            elif isinstance(value, list):
+                clean[key] = [item for item in value[:8] if isinstance(item, str) and item in allowed]
+        for key in OPERATIONAL_CONTEXT_NUMBERS:
+            if key in context and (context[key] is None or isinstance(context[key], (bool, int, float))):
+                clean[key] = context[key]
+        return clean
+
+    def add_feedback(
+        self,
+        *,
+        target_type: str,
+        target_id: str,
+        rating: int,
+        tag: str = "",
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if target_type not in self.VALID_FEEDBACK_TARGETS:
+            raise ValueError(f"target_type must be one of: {', '.join(sorted(self.VALID_FEEDBACK_TARGETS))}")
+        tid = target_id.strip()[:160]
+        if not tid:
+            raise ValueError("target_id must not be empty.")
+        if rating not in (1, -1):
+            raise ValueError("rating must be 1 or -1.")
+        clean_tag = tag.strip().lower()[:48]
+        if clean_tag not in self.VALID_FEEDBACK_TAGS:
+            raise ValueError(f"Unsupported feedback tag: {clean_tag}")
+        clean_context = self._sanitize_feedback_context(context)
+        feedback_id = f"fb_{uuid.uuid4().hex[:14]}"
+        created_at = datetime.now(UTC).isoformat(timespec="seconds")
+        self._connection.execute(
+            """
+            INSERT INTO user_feedback (feedback_id, created_at, target_type, target_id, rating, tag, context_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                feedback_id, created_at, target_type, tid, int(rating), clean_tag,
+                json.dumps(clean_context, ensure_ascii=False, separators=(",", ":")),
+            ),
+        )
+        self._connection.commit()
+        return {
+            "feedback_id": feedback_id,
+            "created_at": created_at,
+            "target_type": target_type,
+            "target_id": tid,
+            "rating": int(rating),
+            "tag": clean_tag,
+            "context": clean_context,
+        }
+
+    def list_feedback(self, limit: int = 100) -> list[dict[str, Any]]:
+        capped = min(max(int(limit), 1), 500)
+        rows = self._connection.execute(
+            """
+            SELECT feedback_id, created_at, target_type, target_id, rating, tag, context_json
+            FROM user_feedback
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (capped,),
+        ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                ctx = json.loads(row[6] or "{}")
+            except json.JSONDecodeError:
+                ctx = {}
+            items.append({
+                "feedback_id": row[0],
+                "created_at": row[1],
+                "target_type": row[2],
+                "target_id": row[3],
+                "rating": int(row[4]),
+                "tag": row[5],
+                "context": ctx if isinstance(ctx, dict) else {},
+            })
+        return items
+
+    def _export_salt(self) -> bytes:
+        """A random secret for this database, so an exported token cannot be matched to a guessed sender."""
+        row = self._connection.execute("SELECT value FROM kv WHERE name = ?", (EXPORT_SALT_NAME,)).fetchone()
+        if row is None:
+            self._connection.execute("INSERT OR IGNORE INTO kv (name, value) VALUES (?, ?)",
+                                     (EXPORT_SALT_NAME, json.dumps(secrets.token_hex(32))))
+            self._connection.commit()
+            row = self._connection.execute("SELECT value FROM kv WHERE name = ?", (EXPORT_SALT_NAME,)).fetchone()
+        return bytes.fromhex(json.loads(row[0]))
+
+    def export_feedback_eval_cases(self, anonymize: bool = True, limit: int = 500) -> dict[str, Any]:
+        """Export user feedback + overrides into an eval-ready JSON payload."""
+        items = self.list_feedback(limit=limit)
+        overrides = self.list_overrides()
+        salt = self._export_salt() if anonymize else b""
+
+        def token(value: str, prefix: str) -> str:
+            return f"{prefix}_{hashlib.blake2b(value.encode('utf-8'), key=salt, digest_size=8).hexdigest()}"
+
+        exported_cases: list[dict[str, Any]] = []
+        for item in items:
+            ctx = dict(item["context"])
+            target_id = item["target_id"]
+            if anonymize:
+                target_id = token(target_id, "target")
+                # Rebuilt from the allow-list, so rows saved by older versions cannot leak either.
+                ctx = self._operational_context(ctx) | {
+                    key: token(str(ctx[key]), key[:4]) for key in IDENTIFYING_CONTEXT_KEYS if ctx.get(key)}
+            exported_cases.append({
+                "case_id": item["feedback_id"],
+                "created_at": item["created_at"],
+                "target_type": item["target_type"],
+                "target_id": target_id,
+                "rating": item["rating"],
+                "tag": item["tag"],
+                "context": ctx,
+            })
+
+        exported_overrides: list[dict[str, Any]] = []
+        for ov in overrides.values():
+            exported_overrides.append({
+                "group_key": token(ov["group_key"], "pub") if anonymize else ov["group_key"],
+                "category": ov["category"],
+                "muted": ov["muted"],
+                "updated_at": ov["updated_at"],
+            })
+
+        return {
+            "schema": "newsletter-agent-feedback-export-v1",
+            "exported_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "anonymized": bool(anonymize),
+            "counts": {
+                "feedback_cases": len(exported_cases),
+                "positive": sum(1 for c in exported_cases if c["rating"] > 0),
+                "negative": sum(1 for c in exported_cases if c["rating"] < 0),
+                "overrides": len(exported_overrides),
+            },
+            "cases": exported_cases,
+            "overrides": exported_overrides,
+        }
+
+
+class VisitorFeedbackStore(FeedbackStore):
+    """Overrides and feedback for one hosted-demo visitor. In memory only, and gone when closed."""
+
+    def __init__(self) -> None:
+        self._connection = sqlite3.connect(":memory:")
+        self._connection.executescript(SCHEMA)
+
+    def close(self) -> None:
+        self._connection.close()
+
+
+class InventoryStore(FeedbackStore):
     """Private data for one folder. Normal runs use ~/.newsletter-agent/inventory."""
 
     def __init__(self, directory: Path | None = None, checkpoint_name: str = "checkpoint.json"):
@@ -437,6 +694,7 @@ class InventoryStore:
                 )
         cutoff_iso = datetime.fromtimestamp(max(0, cutoff) / 1000.0, tz=UTC).isoformat(timespec="milliseconds")
         self._connection.execute("DELETE FROM traces WHERE created_at < ?", (cutoff_iso,))
+        self._connection.execute("DELETE FROM user_feedback WHERE created_at < ?", (cutoff_iso,))
         self._connection.commit()
         return removed
 
@@ -534,210 +792,6 @@ class InventoryStore:
                 "error_code": row[18],
             })
         return result
-
-    # --- Human-in-the-loop overrides (v4) -------------------------------------------
-
-    def list_overrides(self) -> dict[str, dict[str, Any]]:
-        rows = self._connection.execute(
-            "SELECT group_key, category, muted, note, updated_at FROM user_overrides ORDER BY updated_at DESC"
-        ).fetchall()
-        return {
-            row[0]: {
-                "group_key": row[0],
-                "category": row[1],
-                "muted": bool(row[2]),
-                "note": row[3],
-                "updated_at": row[4],
-            }
-            for row in rows
-        }
-
-    def set_override(
-        self,
-        group_key: str,
-        *,
-        category: str | None = None,
-        muted: bool = False,
-        note: str = "",
-    ) -> dict[str, Any] | None:
-        key = group_key.strip()[:240]
-        if not key:
-            raise ValueError("group_key must not be empty.")
-        clean_note = note.strip()[:240]
-        if category is None and not muted and not clean_note:
-            self.delete_override(key)
-            return None
-        updated_at = datetime.now(UTC).isoformat(timespec="seconds")
-        self._connection.execute(
-            """
-            INSERT OR REPLACE INTO user_overrides (group_key, category, muted, note, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (key, category, int(bool(muted)), clean_note, updated_at),
-        )
-        self._connection.commit()
-        return {
-            "group_key": key,
-            "category": category,
-            "muted": bool(muted),
-            "note": clean_note,
-            "updated_at": updated_at,
-        }
-
-    def delete_override(self, group_key: str) -> bool:
-        cursor = self._connection.execute("DELETE FROM user_overrides WHERE group_key = ?", (group_key.strip(),))
-        self._connection.commit()
-        return cursor.rowcount > 0
-
-    # --- User feedback & anonymized eval export (v4) --------------------------------
-
-    VALID_FEEDBACK_TARGETS = frozenset({"chat_turn", "search_hit", "briefing_bullet", "publication"})
-    VALID_FEEDBACK_TAGS = frozenset({
-        "", "helpful", "wrong_category", "unsupported_bullet", "poor_retrieval",
-        "bad_tool_choice", "hallucination", "too_verbose", "missing_citation",
-    })
-
-    @staticmethod
-    def _sanitize_feedback_context(context: dict[str, Any] | None) -> dict[str, Any]:
-        """Keep small non-body metadata fields; strip any key that could hold email body text."""
-        if not isinstance(context, dict):
-            return {}
-        blocked = {"body", "raw_body", "html", "email_body", "content", "snippet_full"}
-        clean: dict[str, Any] = {}
-        for k, v in list(context.items())[:16]:
-            key = str(k).strip()[:48]
-            if not key or key.lower() in blocked:
-                continue
-            if isinstance(v, (bool, int, float)) or v is None:
-                clean[key] = v
-            elif isinstance(v, str):
-                clean[key] = v.strip()[:200]
-            elif isinstance(v, list):
-                clean[key] = [str(item)[:64] for item in v[:8]]
-        return clean
-
-    def add_feedback(
-        self,
-        *,
-        target_type: str,
-        target_id: str,
-        rating: int,
-        tag: str = "",
-        context: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        if target_type not in self.VALID_FEEDBACK_TARGETS:
-            raise ValueError(f"target_type must be one of: {', '.join(sorted(self.VALID_FEEDBACK_TARGETS))}")
-        tid = target_id.strip()[:160]
-        if not tid:
-            raise ValueError("target_id must not be empty.")
-        if rating not in (1, -1):
-            raise ValueError("rating must be 1 or -1.")
-        clean_tag = tag.strip().lower()[:48]
-        if clean_tag not in self.VALID_FEEDBACK_TAGS:
-            raise ValueError(f"Unsupported feedback tag: {clean_tag}")
-        clean_context = self._sanitize_feedback_context(context)
-        feedback_id = f"fb_{uuid.uuid4().hex[:14]}"
-        created_at = datetime.now(UTC).isoformat(timespec="seconds")
-        self._connection.execute(
-            """
-            INSERT INTO user_feedback (feedback_id, created_at, target_type, target_id, rating, tag, context_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                feedback_id, created_at, target_type, tid, int(rating), clean_tag,
-                json.dumps(clean_context, ensure_ascii=False, separators=(",", ":")),
-            ),
-        )
-        self._connection.commit()
-        return {
-            "feedback_id": feedback_id,
-            "created_at": created_at,
-            "target_type": target_type,
-            "target_id": tid,
-            "rating": int(rating),
-            "tag": clean_tag,
-            "context": clean_context,
-        }
-
-    def list_feedback(self, limit: int = 100) -> list[dict[str, Any]]:
-        capped = min(max(int(limit), 1), 500)
-        rows = self._connection.execute(
-            """
-            SELECT feedback_id, created_at, target_type, target_id, rating, tag, context_json
-            FROM user_feedback
-            ORDER BY created_at DESC
-            LIMIT ?
-            """,
-            (capped,),
-        ).fetchall()
-        items: list[dict[str, Any]] = []
-        for row in rows:
-            try:
-                ctx = json.loads(row[6] or "{}")
-            except json.JSONDecodeError:
-                ctx = {}
-            items.append({
-                "feedback_id": row[0],
-                "created_at": row[1],
-                "target_type": row[2],
-                "target_id": row[3],
-                "rating": int(row[4]),
-                "tag": row[5],
-                "context": ctx if isinstance(ctx, dict) else {},
-            })
-        return items
-
-    @staticmethod
-    def _anon_token(value: str, prefix: str = "id") -> str:
-        digest = hashlib.blake2b(value.encode("utf-8"), digest_size=6).hexdigest()
-        return f"{prefix}_{digest}"
-
-    def export_feedback_eval_cases(self, anonymize: bool = True, limit: int = 500) -> dict[str, Any]:
-        """Export user feedback + overrides into an eval-ready JSON payload."""
-        items = self.list_feedback(limit=limit)
-        overrides = self.list_overrides()
-        sensitive_keys = {"publication", "group_key", "sender", "subject", "query", "message_id", "doc_id", "note"}
-        exported_cases: list[dict[str, Any]] = []
-        for item in items:
-            ctx = dict(item["context"])
-            target_id = item["target_id"]
-            if anonymize:
-                target_id = self._anon_token(target_id, "target")
-                for key in list(ctx):
-                    if key.lower() in sensitive_keys and isinstance(ctx[key], str) and ctx[key]:
-                        ctx[key] = self._anon_token(ctx[key], key.lower()[:4])
-            exported_cases.append({
-                "case_id": item["feedback_id"],
-                "created_at": item["created_at"],
-                "target_type": item["target_type"],
-                "target_id": target_id,
-                "rating": item["rating"],
-                "tag": item["tag"],
-                "context": ctx,
-            })
-
-        exported_overrides: list[dict[str, Any]] = []
-        for ov in overrides.values():
-            exported_overrides.append({
-                "group_key": self._anon_token(ov["group_key"], "pub") if anonymize else ov["group_key"],
-                "category": ov["category"],
-                "muted": ov["muted"],
-                "updated_at": ov["updated_at"],
-            })
-
-        return {
-            "schema": "newsletter-agent-feedback-export-v1",
-            "exported_at": datetime.now(UTC).isoformat(timespec="seconds"),
-            "anonymized": bool(anonymize),
-            "counts": {
-                "feedback_cases": len(exported_cases),
-                "positive": sum(1 for c in exported_cases if c["rating"] > 0),
-                "negative": sum(1 for c in exported_cases if c["rating"] < 0),
-                "overrides": len(exported_overrides),
-            },
-            "cases": exported_cases,
-            "overrides": exported_overrides,
-        }
 
     # --- Reports ---------------------------------------------------------------------
 

@@ -9,6 +9,7 @@ import {
   streamChat,
   submitApproval,
 } from './api'
+import { applyDone } from './messages'
 import { ChatPanel } from './components/ChatPanel'
 import { OpsPanel } from './components/OpsPanel'
 import { SearchPanel } from './components/SearchPanel'
@@ -186,15 +187,7 @@ export function App() {
             case 'token':
               return { ...msg, content: msg.content + event.delta }
             case 'done':
-              return {
-                ...msg,
-                content: msg.content || event.answer,
-                citations: event.citations || [],
-                usage: event.usage,
-                verification: event.verification,
-                telemetry: event.telemetry,
-                streaming: false,
-              }
+              return applyDone(msg, event)
             case 'error':
               return { ...msg, error: event.message, streaming: false }
             default:

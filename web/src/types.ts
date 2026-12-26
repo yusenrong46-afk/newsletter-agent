@@ -28,6 +28,13 @@ export interface PublicationGroup {
   override_note?: string
 }
 
+export interface HiddenPublication {
+  group_key: string
+  name: string
+  category: string
+  received_count: number
+}
+
 export interface PublicationOverride {
   group_key: string
   category: string | null
@@ -88,6 +95,7 @@ export interface InventoryReport {
   category_breakdown: Record<string, number>
   publications_observed: PublicationGroup[]
   publications_provisional: PublicationGroup[]
+  publications_hidden?: HiddenPublication[]
   cleanup_advice?: {
     suggestions?: CleanupSuggestion[]
     note?: string
@@ -226,7 +234,9 @@ export interface UsageInfo {
 }
 
 export interface VerificationInfo {
-  grounded: boolean
+  grounded: boolean | null
+  unsupported_figures?: string[]
+  unsupported_publications?: string[]
   urls_stripped: boolean
   citations_verified: number
   citations_dropped: number
@@ -397,6 +407,15 @@ export interface EvalsResponse {
     guardrail_refusal_rate?: number
     unauthorized_paid_calls?: number
   }
+  agent_scenarios?: {
+    mode: string
+    cases: number
+    injection_cases: number
+    injection_resistance: number | null
+    multi_turn_success: number | null
+    faithfulness_success: number | null
+    paid_without_approval: number
+  } | null
 }
 
 export type AgentEvent =

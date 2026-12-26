@@ -29,11 +29,11 @@
       "projected_costs": {
         "first_scan_classification": {
           "estimated_tokens": 33800,
-          "estimated_usd": 0.01898
+          "estimated_usd": 0.0052
         },
         "cached_rerun": {
           "estimated_tokens": 1560,
-          "estimated_usd": 0.000876
+          "estimated_usd": 0.00024
         },
         "optional_openai_embeddings": {
           "estimated_tokens": 1350,
@@ -67,11 +67,11 @@
       "projected_costs": {
         "first_scan_classification": {
           "estimated_tokens": 338000,
-          "estimated_usd": 0.1898
+          "estimated_usd": 0.052
         },
         "cached_rerun": {
           "estimated_tokens": 16640,
-          "estimated_usd": 0.009344
+          "estimated_usd": 0.00256
         },
         "optional_openai_embeddings": {
           "estimated_tokens": 13500,
@@ -105,11 +105,11 @@
       "projected_costs": {
         "first_scan_classification": {
           "estimated_tokens": 1690000,
-          "estimated_usd": 0.949
+          "estimated_usd": 0.26
         },
         "cached_rerun": {
           "estimated_tokens": 84240,
-          "estimated_usd": 0.047304
+          "estimated_usd": 0.01296
         },
         "optional_openai_embeddings": {
           "estimated_tokens": 67500,

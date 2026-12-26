@@ -189,6 +189,8 @@ def record_usage(run: "InventoryRun", response, estimate: int):
         run.state.usage_total["output_tokens"] += usage.output_tokens
         run.state.usage_total["total_tokens"] += usage.total_tokens
         run.tokens_this_run += usage.total_tokens
+        run.input_tokens_this_run += usage.input_tokens
+        run.output_tokens_this_run += usage.output_tokens
     else:
         run.calls_without_usage += 1
         run.tokens_this_run += estimate

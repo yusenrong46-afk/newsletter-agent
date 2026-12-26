@@ -19,7 +19,8 @@ import {
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { submitFeedback } from '../api'
-import type { ApprovalState, ChatMessage, Citation, ToolTrace, WorkbenchMode } from '../types'
+import { groundingBadge } from '../messages'
+import type { ApprovalState, ChatMessage, Citation, ToolTrace, WorkbenchMode, VerificationInfo } from '../types'
 import { MarkdownText } from './MarkdownText'
 
 const STARTER_PROMPTS = [
@@ -189,6 +190,17 @@ interface ChatPanelProps {
   onCitationClick: (citation: Citation) => void
 }
 
+function GroundingTag({ verification }: { verification?: VerificationInfo }) {
+  const badge = groundingBadge(verification)
+  if (!badge) return null
+  return (
+    <span className={`${badge.tone}-tag`} title={badge.title}>
+      {badge.tone === 'verified' && <ShieldCheck size={12} />}
+      <span>{badge.label}</span>
+    </span>
+  )
+}
+
 export function ChatPanel({
   mode,
   modelName,
@@ -346,12 +358,7 @@ export function ChatPanel({
                 {msg.role === 'assistant' && !msg.streaming && msg.usage && (
                   <>
                     <div className="turn-footer">
-                      {msg.verification?.grounded && (
-                        <span className="verified-tag" title="Citations and links verified deterministically in Python">
-                          <ShieldCheck size={12} />
-                          <span>Grounded ✓</span>
-                        </span>
-                      )}
+                      <GroundingTag verification={msg.verification} />
                       {msg.verification?.urls_stripped && (
                         <span className="unverified-tag">URLs stripped</span>
                       )}
