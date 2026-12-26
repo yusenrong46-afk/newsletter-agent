@@ -570,7 +570,7 @@ class HybridSearchIndex:
             WHERE {where_sql}
             ORDER BY bm25(search_fts, 0.0, 2.0, 1.5, 1.0) ASC, d.internal_date DESC
             LIMIT ?
-            """,
+            """,  # noqa: S608  # where_sql uses static predicates only; values are bound via ?
             [fts_query, *extra_params, pool_size],
         ).fetchall()
         ranks: dict[str, int] = {}
@@ -607,7 +607,7 @@ class HybridSearchIndex:
             WHERE {where_sql}
             ORDER BY d.internal_date DESC
             LIMIT ?
-            """,
+            """,  # noqa: S608  # where_sql uses static predicates only; values are bound via ?
             [embedder.model_name, *extra_params, MAX_VECTOR_SCAN_DOCS],
         ).fetchall()
         scored: list[tuple[float, tuple[Any, ...]]] = []

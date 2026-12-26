@@ -582,4 +582,42 @@ def test_overrides_and_feedback_flywheel_endpoints_and_cli(tmp_path, monkeypatch
     assert "secret.example" not in out_file.read_text(encoding="utf-8")
 
 
+def test_public_demo_refuses_live_mode_and_enforces_rate_limits():
+    from newsletter_agent.server import SlidingWindowRateLimiter, run_ui_command
+
+    with pytest.raises(ValueError, match="--public-demo"):
+        create_app(mode="live", public_demo=True)
+
+    with pytest.raises(ValueError, match="--public-demo"):
+        run_ui_command(demo=False, public_demo=True)
+
+    limiter = SlidingWindowRateLimiter(chat_limit=2, api_limit=3, window_seconds=60.0)
+    app = create_app(mode="demo", now=FIXED_NOW, public_demo=True, rate_limiter=limiter)
+    with TestClient(app, base_url="https://newsletter-demo.onrender.com") as client:
+        # Non-loopback Host is allowed in public_demo, and security headers remain strict.
+        r1 = client.get("/api/status", headers={"x-forwarded-for": "203.0.113.10"})
+        assert r1.status_code == 200
+        assert "script-src 'self'" in r1.headers["content-security-policy"]
+        assert client.get("/api/status", headers={"x-forwarded-for": "203.0.113.10"}).status_code == 200
+        assert client.get("/api/status", headers={"x-forwarded-for": "203.0.113.10"}).status_code == 200
+
+        # 4th API request within window from same IP returns 429 + Retry-After
+        r4 = client.get("/api/status", headers={"x-forwarded-for": "203.0.113.10"})
+        assert r4.status_code == 429
+        assert int(r4.headers["retry-after"]) >= 1
+
+        # Different IP still has its own clean bucket
+        r_other = client.get("/api/status", headers={"x-forwarded-for": "203.0.113.99"})
+        assert r_other.status_code == 200
+
+        # Cross-origin POST from an unrelated origin is still rejected with 403 in public_demo
+        cross = client.post(
+            "/api/feedback",
+            json={"target_type": "chat_turn", "target_id": "t1", "rating": 1},
+            headers={"origin": "https://evil.example", "x-forwarded-for": "203.0.113.99"},
+        )
+        assert cross.status_code == 403
+
+
+
 

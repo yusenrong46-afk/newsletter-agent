@@ -140,7 +140,7 @@ def list_headers(list_id: str) -> dict:
 
 def build_demo_mailbox(now: datetime) -> SyntheticGmail:
     """About 170 invented emails over 90 days, the same every run for a given date."""
-    rng = random.Random(42)
+    rng = random.Random(42)  # noqa: S311  # Deterministic synthetic test mailbox, not cryptographic
     now_ms = int(now.timestamp() * 1000)
     messages = []
 

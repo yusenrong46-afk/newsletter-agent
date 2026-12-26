@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import tempfile
 import time
 import uuid
 import webbrowser
+from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -58,6 +60,9 @@ MAX_QUERY_CHARS = 500
 MAX_BODY_BYTES = 64 * 1024
 DEFAULT_APPROVAL_TIMEOUT = 120.0
 LOCAL_ORIGINS = frozenset({"127.0.0.1", "localhost", "::1"})
+PUBLIC_DEMO_CHAT_RPM = 30
+PUBLIC_DEMO_API_RPM = 120
+PUBLIC_DEMO_MAX_TRACKED_IPS = 2048
 # The React bundle is served from this server only: no inline scripts, no third-party hosts.
 CONTENT_SECURITY_POLICY = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
@@ -68,39 +73,124 @@ CONTENT_SECURITY_POLICY = (
 UI_DIST_DIR = Path(__file__).parent / "ui_dist"
 
 
-def _is_allowed_origin(origin: str) -> bool:
+class SlidingWindowRateLimiter:
+    """Pure-Python per-IP sliding-window rate limiter used in `--public-demo` mode."""
+
+    def __init__(
+        self,
+        *,
+        chat_limit: int = PUBLIC_DEMO_CHAT_RPM,
+        api_limit: int = PUBLIC_DEMO_API_RPM,
+        window_seconds: float = 60.0,
+    ):
+        self.chat_limit = chat_limit
+        self.api_limit = api_limit
+        self.window_seconds = window_seconds
+        self._buckets: dict[str, deque[float]] = {}
+
+    def check(self, client_ip: str, bucket: Literal["chat", "api"], *, now: float | None = None) -> tuple[bool, int]:
+        """Return (allowed, retry_after_seconds)."""
+        current = time.monotonic() if now is None else now
+        limit = self.chat_limit if bucket == "chat" else self.api_limit
+        key = f"{bucket}:{client_ip}"
+        timestamps = self._buckets.get(key)
+        if timestamps is None:
+            if len(self._buckets) >= PUBLIC_DEMO_MAX_TRACKED_IPS:
+                self._evict_stale(current)
+            timestamps = deque()
+            self._buckets[key] = timestamps
+        cutoff = current - self.window_seconds
+        while timestamps and timestamps[0] <= cutoff:
+            timestamps.popleft()
+        if len(timestamps) >= limit:
+            retry_after = max(1, int(self.window_seconds - (current - timestamps[0])) + 1)
+            return False, retry_after
+        timestamps.append(current)
+        return True, 0
+
+    def _evict_stale(self, current: float) -> None:
+        cutoff = current - self.window_seconds
+        stale = [k for k, dq in self._buckets.items() if not dq or dq[-1] <= cutoff]
+        for k in stale:
+            del self._buckets[k]
+        if len(self._buckets) >= PUBLIC_DEMO_MAX_TRACKED_IPS:
+            for k in list(self._buckets)[: PUBLIC_DEMO_MAX_TRACKED_IPS // 4]:
+                del self._buckets[k]
+
+
+def _host_hostname(host: str | None) -> str:
+    if not host:
+        return ""
+    try:
+        return (urlparse(f"//{host}").hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _is_allowed_origin(origin: str, *, public_demo: bool = False, request_host: str | None = None) -> bool:
     parsed = urlparse(origin)
-    return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in LOCAL_ORIGINS
+    if parsed.scheme not in ("http", "https"):
+        return False
+    origin_host = (parsed.hostname or "").lower()
+    if origin_host in LOCAL_ORIGINS:
+        return True
+    if public_demo and request_host:
+        return bool(origin_host) and origin_host == _host_hostname(request_host)
+    return False
 
 
 def _is_allowed_host(host: str | None) -> bool:
     """Only answer requests addressed to a loopback name. This blocks DNS-rebinding pages,
     which reach 127.0.0.1 through an attacker-controlled hostname and would otherwise be
     able to read /api/inventory and /api/search as same-origin."""
-    if not host:
-        return False
-    try:
-        hostname = urlparse(f"//{host}").hostname
-    except ValueError:
-        return False
-    return (hostname or "").lower() in LOCAL_ORIGINS
+    return _host_hostname(host) in LOCAL_ORIGINS
+
+
+def _client_ip(request: Request, *, trust_forwarded: bool) -> str:
+    if trust_forwarded:
+        forwarded = request.headers.get("x-forwarded-for", "").split(",", 1)[0].strip()
+        if forwarded:
+            return forwarded[:64]
+    return request.client.host if request.client else "unknown"
 
 
 class LocalSecurityMiddleware(BaseHTTPMiddleware):
-    """Add strict security headers and reject non-local or cross-origin requests to the localhost API."""
+    """Add strict security headers and reject non-local or cross-origin requests to the localhost API.
+
+    In opt-in `--public-demo` mode (strictly demo-only), non-loopback hosts are permitted for
+    hosted sandbox deployments while keeping same-origin CSRF checks, strict JSON Content-Type,
+    CSP, and per-IP sliding-window rate limiting.
+    """
+
+    def __init__(self, app, *, public_demo: bool = False, rate_limiter: SlidingWindowRateLimiter | None = None):
+        super().__init__(app)
+        self.public_demo = public_demo
+        self.rate_limiter = rate_limiter
 
     async def dispatch(self, request: Request, call_next) -> Response:
-        if not _is_allowed_host(request.headers.get("host")):
+        started = time.perf_counter()
+        host = request.headers.get("host")
+        if not self.public_demo and not _is_allowed_host(host):
             return JSONResponse({"error": "Unknown host. Open the workbench via 127.0.0.1 or localhost."},
                                 status_code=421)
         if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.url.path.startswith("/api/"):
             origin = request.headers.get("origin")
-            if origin and not _is_allowed_origin(origin):
+            if origin and not _is_allowed_origin(origin, public_demo=self.public_demo, request_host=host):
                 return JSONResponse({"error": "Cross-origin requests are not allowed."}, status_code=403)
             # Requiring JSON rules out "simple" cross-site form/text POSTs that skip CORS preflight.
             content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if content_type != "application/json":
                 return JSONResponse({"error": "Content-Type must be application/json."}, status_code=415)
+        if self.public_demo and self.rate_limiter is not None and request.url.path.startswith("/api/"):
+            ip = _client_ip(request, trust_forwarded=True)
+            bucket: Literal["chat", "api"] = "chat" if request.url.path == "/api/chat/stream" else "api"
+            allowed, retry_after = self.rate_limiter.check(ip, bucket)
+            if not allowed:
+                return JSONResponse(
+                    {"error": f"Rate limit exceeded for public demo ({bucket}). Try again shortly."},
+                    status_code=429,
+                    headers={"Retry-After": str(retry_after)},
+                )
         response: Response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
@@ -108,6 +198,15 @@ class LocalSecurityMiddleware(BaseHTTPMiddleware):
         response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         if request.url.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
+        if self.public_demo:
+            log_json_event(
+                "http_request",
+                force=True,
+                method=request.method,
+                path=request.url.path,
+                status=response.status_code,
+                duration_ms=int((time.perf_counter() - started) * 1000),
+            )
         return response
 
 
@@ -341,14 +440,16 @@ class WorkbenchState:
 
     @staticmethod
     def _find_bundled_reference_eval() -> Path | None:
-        # Locate checked-in real-model reference eval when running from a source checkout.
+        # Locate checked-in real-model reference eval from source checkouts or container WORKDIR.
         here = Path(__file__).resolve()
-        for parent in here.parents[:4]:
+        search_roots = (*here.parents[:6], Path.cwd())
+        for parent in search_roots:
             candidate_dir = parent / "evals" / "results"
             if candidate_dir.is_dir():
                 matches = sorted(candidate_dir.glob("*.json"))
                 if matches:
-                    return matches[-1]
+                    real_matches = [m for m in matches if not m.name.startswith("offline")]
+                    return real_matches[-1] if real_matches else matches[-1]
         return None
 
     def load_eval_snapshot(self, *, refresh: bool = False) -> dict[str, Any]:
@@ -458,6 +559,8 @@ def create_app(
     now: datetime | None = None,
     openai_client_factory: Callable[[], Any] | None = None,
     ui_dist_dir: Path | None = None,
+    public_demo: bool = False,
+    rate_limiter: SlidingWindowRateLimiter | None = None,
 ) -> Starlette:
     """Create the Starlette ASGI application for the local Agent Workbench."""
     wb = state or WorkbenchState(
@@ -467,6 +570,8 @@ def create_app(
         openai_client_factory=openai_client_factory,
         ui_dist_dir=ui_dist_dir,
     )
+    if public_demo and wb.mode != "demo":
+        raise ValueError("--public-demo can only be used together with --demo.")
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
@@ -872,24 +977,37 @@ def create_app(
     ]
 
     app = Starlette(routes=routes, lifespan=lifespan)
-    app.add_middleware(LocalSecurityMiddleware)
+    active_limiter = rate_limiter or (SlidingWindowRateLimiter() if public_demo else None)
+    app.add_middleware(LocalSecurityMiddleware, public_demo=public_demo, rate_limiter=active_limiter)
     app.state.workbench = wb
     return app
 
 
-def run_ui_command(demo: bool = False, port: int = DEFAULT_PORT, open_browser: bool = True) -> int:
-    """CLI handler for `newsletter-agent ui [--demo] [--port 8765] [--no-open]`."""
+def run_ui_command(
+    demo: bool = False,
+    port: int = DEFAULT_PORT,
+    open_browser: bool = True,
+    public_demo: bool = False,
+) -> int:
+    """CLI handler for `newsletter-agent ui [--demo] [--public-demo] [--port 8765] [--no-open]`."""
     import uvicorn
 
+    if public_demo and not demo:
+        raise ValueError("--public-demo can only be used together with --demo.")
+
+    if public_demo and os.environ.get("PORT", "").strip().isdigit():
+        port = int(os.environ["PORT"].strip())
     if not 1 <= port <= 65535:
         raise ValueError("--port must be between 1 and 65535")
+
     mode: Literal["demo", "live"] = "demo" if demo else "live"
-    url = f"http://{DEFAULT_HOST}:{port}"
-    print(f"Starting Newsletter Agent Workbench ({mode} mode) on {url}")
+    host = "0.0.0.0" if public_demo else DEFAULT_HOST  # noqa: S104  # Demo-only synthetic sandbox explicitly opted in
+    url = f"http://{host}:{port}"
+    print(f"Starting Newsletter Agent Workbench ({mode} mode{', public-demo' if public_demo else ''}) on {url}")
     if mode == "demo":
         print("Demo mode: synthetic mailbox, real local tools and in-memory MCP server. No Gmail or OpenAI key needed.")
-    if open_browser:
+    if open_browser and not public_demo:
         webbrowser.open(url)
-    app = create_app(mode=mode)
-    uvicorn.run(app, host=DEFAULT_HOST, port=port, log_level="warning")
+    app = create_app(mode=mode, public_demo=public_demo)
+    uvicorn.run(app, host=host, port=port, log_level="warning")
     return 0

@@ -138,33 +138,39 @@ class SqliteCache(MutableMapping[str, dict]):
 
     def __getitem__(self, key: str) -> dict:
         row = self._connection.execute(
-            f"SELECT {self._value} FROM {self._table} WHERE {self._key} = ?", (key,)).fetchone()
+            f"SELECT {self._value} FROM {self._table} WHERE {self._key} = ?", (key,),  # noqa: S608
+        ).fetchone()
         if row is None:
             raise KeyError(key)
         return json.loads(row[0])
 
     def __setitem__(self, key: str, value: dict):
         self._connection.execute(
-            f"INSERT OR REPLACE INTO {self._table} ({self._key}, {self._extra_column}, {self._value}) "
+            f"INSERT OR REPLACE INTO {self._table} ({self._key}, {self._extra_column}, {self._value}) "  # noqa: S608
             "VALUES (?, ?, ?)",
             (key, self._extra_value(key, value), json.dumps(value, ensure_ascii=False, separators=(",", ":"))),
         )
 
     def __delitem__(self, key: str):
-        cursor = self._connection.execute(f"DELETE FROM {self._table} WHERE {self._key} = ?", (key,))
+        cursor = self._connection.execute(
+            f"DELETE FROM {self._table} WHERE {self._key} = ?", (key,),  # noqa: S608
+        )
         if cursor.rowcount == 0:
             raise KeyError(key)
 
     def __contains__(self, key: object) -> bool:
         return self._connection.execute(
-            f"SELECT 1 FROM {self._table} WHERE {self._key} = ?", (key,)).fetchone() is not None
+            f"SELECT 1 FROM {self._table} WHERE {self._key} = ?", (key,),  # noqa: S608
+        ).fetchone() is not None
 
     def __iter__(self) -> Iterator[str]:
-        keys = [row[0] for row in self._connection.execute(f"SELECT {self._key} FROM {self._table}")]
+        keys = [
+            row[0] for row in self._connection.execute(f"SELECT {self._key} FROM {self._table}")  # noqa: S608
+        ]
         return iter(keys)
 
     def __len__(self) -> int:
-        return self._connection.execute(f"SELECT COUNT(*) FROM {self._table}").fetchone()[0]
+        return self._connection.execute(f"SELECT COUNT(*) FROM {self._table}").fetchone()[0]  # noqa: S608
 
 
 def _create_private_file(path: Path):
@@ -305,7 +311,10 @@ class InventoryStore:
             raise
 
     def _is_empty(self) -> bool:
-        return not any(self._connection.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in TABLES)
+        return not any(
+            self._connection.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()  # noqa: S608
+            for table in TABLES
+        )
 
     def _migrate_legacy_json(self):
         """Import v0.1 JSON caches once, so an upgrade never re-reads Gmail or re-bills the model."""
@@ -417,9 +426,15 @@ class InventoryStore:
             for start in range(0, len(old_docs), 500):
                 batch = old_docs[start:start + 500]
                 placeholders = ",".join("?" for _ in batch)
-                self._connection.execute(f"DELETE FROM search_fts WHERE doc_id IN ({placeholders})", batch)
-                self._connection.execute(f"DELETE FROM search_embeddings WHERE doc_id IN ({placeholders})", batch)
-                self._connection.execute(f"DELETE FROM search_docs WHERE doc_id IN ({placeholders})", batch)
+                self._connection.execute(
+                    f"DELETE FROM search_fts WHERE doc_id IN ({placeholders})", batch,  # noqa: S608
+                )
+                self._connection.execute(
+                    f"DELETE FROM search_embeddings WHERE doc_id IN ({placeholders})", batch,  # noqa: S608
+                )
+                self._connection.execute(
+                    f"DELETE FROM search_docs WHERE doc_id IN ({placeholders})", batch,  # noqa: S608
+                )
         cutoff_iso = datetime.fromtimestamp(max(0, cutoff) / 1000.0, tz=UTC).isoformat(timespec="milliseconds")
         self._connection.execute("DELETE FROM traces WHERE created_at < ?", (cutoff_iso,))
         self._connection.commit()
@@ -792,6 +807,9 @@ def database_rows(directory: Path) -> dict[str, Any]:
     """Row counts per table, for `newsletter-agent setup` and tests."""
     connection = sqlite3.connect(directory / DATABASE_NAME)
     try:
-        return {table: connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in TABLES}
+        return {
+            table: connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]  # noqa: S608
+            for table in TABLES
+        }
     finally:
         connection.close()

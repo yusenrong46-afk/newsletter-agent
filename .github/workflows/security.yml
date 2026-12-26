@@ -1,0 +1,49 @@
+name: Security
+
+on:
+  schedule:
+    # Weekly Monday 06:00 UTC supply-chain and static security audit.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "pyproject.toml"
+      - "uv.lock"
+      - "web/package.json"
+      - "web/package-lock.json"
+      - ".github/workflows/security.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  python-security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          python-version: "3.13"
+      - name: Install locked dependencies
+        run: uv sync --locked
+      - name: Static security lint (ruff Bandit rules)
+        run: uv run ruff check --select S src/
+      - name: Python dependency vulnerability audit (pip-audit)
+        run: uv run --with pip-audit pip-audit
+
+  web-security:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install locked JS dependencies
+        run: npm ci
+      - name: JS dependency audit (high+ severity)
+        run: npm audit --audit-level=high

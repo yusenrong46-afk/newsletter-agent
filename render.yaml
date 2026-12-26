@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: newsletter-agent-demo
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: NEWSLETTER_AGENT_JSON_LOGS
+        value: "1"

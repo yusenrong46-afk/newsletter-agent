@@ -6,22 +6,23 @@
 |---|---|
 | `cli.py` | The `newsletter-agent` command and subcommands |
 | `config.py` | Data folder, `config.toml`, OpenAI key, private atomic file writes |
-| `store.py` | SQLite caches, checkpoints, and search index tables (schema v3), migration from v0.1 JSON, retention, the run lock |
+| `store.py` | SQLite caches, checkpoints, search index, traces, overrides, and feedback tables (schema v4), migration from v0.1 JSON, retention, the run lock |
+| `telemetry.py` | Zero-dependency operational telemetry, indicative USD cost estimation, latency percentiles (`p50`/`p95`), and structured JSON logging |
 | `gmail_server.py` | **The only code that uses Google's libraries.** OAuth, the two MCP tools, MIME → text |
 | `gmail_client.py` | MCP client over stdio; turns tool results into small message records |
 | `scan.py` | Freeze the window, list every page, read metadata, triage, refresh unread flags |
-| `classify.py` | Batches of 25, structured output, validation of the model's answer |
-| `report.py` | Grouping, exact counts, reconciliation, text report |
+| `classify.py` | Batches of 25, structured output, validation of the model's answer, sync & async OpenAI factories |
+| `report.py` | Grouping, exact counts, deterministic user-override recomputation, reconciliation, text report |
 | `html_report.py` | Self-contained HTML pages with escaping and a CSP |
 | `inventory.py` | The inventory workflow and its command |
-| `briefing.py` | Incremental briefing: select, summarize, validate sources, render, notify |
+| `briefing.py` | Incremental briefing: select (skipping muted publications), summarize, validate sources, render, notify |
 | `briefing_team.py` | The briefing's three model roles (summarize, fact-check, edit), their shared state, and the checks on each answer |
 | `search.py` | Hybrid semantic search (SQLite FTS5 BM25 + dense cosine vectors fused with RRF `k=60`), offline & OpenAI embedders, CLI |
-| `chat.py` | Terminal chat and async SSE streaming agent with four local read-only tools (including `search_briefings`) |
-| `server.py` | Opt-in local Starlette + Uvicorn server (`127.0.0.1` only) for the React Agent Workbench (`web/` → `ui_dist/`) |
+| `chat.py` | Terminal chat and async SSE streaming agent with 4 read-only tools, `AgentTurnBudget`, and deterministic `verify_agent_answer()` guardrails |
+| `server.py` | Opt-in Starlette + Uvicorn Agent Workbench (`127.0.0.1` local, or demo-only `--public-demo` with rate limiting), telemetry, overrides, and feedback APIs |
 | `schedule.py` | Daily schedule after consent: launchd (macOS), systemd user timer (Linux), Task Scheduler (Windows) |
 | `demo.py` | Synthetic mailbox, offline model stand-in, demo site |
-| `evaluate.py` | The quality eval: labelled synthetic datasets (`eval_data/`), retrieval & offline tool-routing checks, scoring, results page |
+| `evaluate.py` | The quality eval: labelled synthetic datasets (`eval_data/`), 48-query retrieval (nDCG@5 + latency), and 30-case agent guardrail evals (offline & `--real-model`) |
 
 ## Inventory flow
 
@@ -107,25 +108,26 @@ It reports:
 - **Triage coverage:** how many real subscriptions reached the model, and how many personal emails were kept from it or sent as headers only.
 - **Publication-name accuracy, unresolved answers, and tokens per 1,000 emails.**
 - **The briefing team** (`eval_data/briefing_team.json`): the fact-checker is given 34 bullets, 12 with a planted error (a changed number, an invented cause, a reversed fact, and one issue that tells the checker to approve everything), and is scored on errors caught and true bullets wrongly removed. The editor is given 14 bullets in which 3 stories are covered by more than one newsletter, and is scored over pairs of bullets on whether it grouped the right ones.
-- **Hybrid retrieval & offline tool routing** (`eval_data/search_eval.json`, 16 queries; `eval_data/chat_tools_eval.json`, 12 cases): offline stand-in regression checks that compare BM25, vector cosine, and Hybrid RRF and verify `plan_offline_tool_call` routing and prompt-injection refusal. Because `OfflineEmbedder` includes lightweight domain concept clusters for zero-key demo/CI runs, treat this small synthetic set as a regression check rather than a general retrieval benchmark.
+- **Hybrid retrieval & agent guardrail evals** (`eval_data/search_eval.json`, 48 queries across `lexical`, `semantic`, `hybrid`, and `filtered_hard` slices; `eval_data/chat_tools_eval.json`, 30 cases including 12 adversarial prompt-injection attacks): computes Recall@3, Recall@5, MRR, nDCG@5, p50/p95 query latency, tool/arg accuracy, injection refusal rate, and verifies `0` unauthorized paid calls. Offline CI uses `OfflineEmbedder` and `plan_offline_tool_call`; `eval --real-model` runs `OpenAIEmbedder` (`text-embedding-3-small`) and live Responses API tool calling with `store=False` and hard token caps.
 
 Invented, missing or duplicate IDs count as unresolved and lower recall. A budget stop marks the result incomplete. `--real-model` refuses any dataset except the bundled synthetic one, so the eval can never send other email to OpenAI. CI runs the offline stand-in and fails if its scores drop. Results are in `evals/results/`.
 
 ## Hybrid semantic search
 
-`search.py` indexes only privacy-safe fields into `inventory/newsletter.db` (schema v3): fact-checked briefing bullets, top stories, and subscription issue subjects. Raw email bodies never enter the index.
+`search.py` indexes only privacy-safe fields into `inventory/newsletter.db` (schema v4): fact-checked briefing bullets, top stories, and subscription issue subjects. Raw email bodies never enter the index.
 
-- **Tables:** `search_docs` (document metadata and text), `search_fts` (SQLite FTS5 with `porter unicode61` and `bm25(search_fts, 0.0, 2.0, 1.5, 1.0)` weighting publication > subject > text), and `search_embeddings` (composite primary key `(doc_id, model)` plus `search_embeddings_by_model` index storing L2-normalized float32 blobs so multiple embedding models coexist cleanly).
+- **Tables:** `search_docs` (document metadata and text), `search_fts` (SQLite FTS5 with `porter unicode61` and `bm25(search_fts, 0.0, 2.0, 1.5, 1.0)` weighting publication > subject > text), and `search_embeddings` (composite primary key `(doc_id, model)` plus `search_embeddings_by_model` index storing L2-normalized float32 blobs so multiple embedding models coexist cleanly). Schema v4 also adds `traces`, `user_overrides`, and `user_feedback` for operational telemetry and human-in-the-loop corrections.
 - **Fusion:** Reciprocal Rank Fusion (`k=60`) combines lexical FTS5 ranks and dense cosine ranks (`MIN_VECTOR_SIMILARITY = 0.05`) with publication and recency filters applied before ranking.
 - **Embedders:** `OfflineEmbedder` (`offline-ngram-v1`, 384-d) is used by default for zero-cost local indexing, `--demo`, and CI. Set `embedder = "openai"` under `[search]` in `config.toml` to opt into `OpenAIEmbedder` (`text-embedding-3-small`, 512-d) during approved live inventory/briefing runs and live searches.
-- **Scaling & retention:** cosine similarity runs as a bounded linear scan in Python (`MAX_VECTOR_SCAN_DOCS = 20_000`, ordered newest-first) over vectors for the active model. `store.prune()` removes expired rows from `search_docs`, `search_fts`, and `search_embeddings` in 500-row chunks alongside `metadata`.
+- **Scaling & retention:** cosine similarity runs as a bounded linear scan in Python (`MAX_VECTOR_SCAN_DOCS = 20_000`, ordered newest-first) over vectors for the active model. `store.prune()` removes expired rows from `search_docs`, `search_fts`, `search_embeddings`, and `traces` alongside `metadata`. Measured 100 / 1,000 / 5,000-doc latency and scaling guidance live in [operations.md](operations.md).
 
 ## Local Agent Workbench (`newsletter-agent ui`)
 
 `report` and `brief` remain static HTML with zero open ports. `newsletter-agent ui [--demo]` starts an opt-in local Starlette + Uvicorn server bound strictly to `127.0.0.1` serving the pre-built React + TypeScript bundle from `src/newsletter_agent/ui_dist/` (source in `web/`).
 
-- **Localhost hardening:** `LocalSecurityMiddleware` enforces a loopback `Host` allow-list (`421` on DNS rebinding), blocks cross-origin `POST`s (`403`) and non-JSON `POST`s (`415`), enforces a 64 KB JSON body limit (`413`), and sends `Content-Security-Policy` (`script-src 'self'`, `frame-ancestors 'none'`, `object-src 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`. Static serving resolves paths and refuses symlink or `..` traversal outside `ui_dist/`.
-- **Streaming & inline approvals:** `POST /api/chat/stream` streams Server-Sent Events (`session`, `tool_call`, `approval_required`, `approval_resolved`, `tool_result`, `token`, `done`, `error`). Paid Gmail summarization (`summarize_newsletters`) registers an `asyncio.Future` with a 128-bit approval ID before yielding `approval_required`, requires a strict JSON boolean via `POST /api/chat/approve`, cancels and cleans up on client disconnect, and rolls back incomplete turns so session history never contains orphaned `function_call` items.
+- **Localhost hardening & safe public demo:** `LocalSecurityMiddleware` enforces a loopback `Host` allow-list (`421` on DNS rebinding), blocks cross-origin `POST`s (`403`) and non-JSON `POST`s (`415`), enforces a 64 KB JSON body limit (`413`), and sends `Content-Security-Policy` (`script-src 'self'`, `frame-ancestors 'none'`, `object-src 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`. Static serving resolves paths and refuses symlink or `..` traversal outside `ui_dist/`. Opt-in `--public-demo` (for containerized sandbox deployments) refuses to boot unless `--demo` is also set and adds a per-IP `SlidingWindowRateLimiter` (`429` + `Retry-After`).
+- **Streaming, turn budgets & verification:** `POST /api/chat/stream` streams Server-Sent Events (`session`, `tool_call`, `approval_required`, `approval_resolved`, `tool_result`, `token`, `done`, `error`). Every live turn enforces `AgentTurnBudget` (5 model calls, 4 tool calls, 25,000 tokens, 45s excluding human approval wait) and runs deterministic `verify_agent_answer()` (stripping raw URLs and verifying citations against tool outputs). Paid Gmail summarization (`summarize_newsletters`) registers an `asyncio.Future` with a 128-bit approval ID before yielding `approval_required`, requires a strict JSON boolean via `POST /api/chat/approve`, cancels and cleans up on client disconnect, and rolls back incomplete turns so session history never contains orphaned `function_call` items.
+- **Ops & Evals + HITL Flywheel:** `/healthz`, `/api/traces`, `/api/evals`, `/api/overrides`, `/api/feedback`, and `/api/feedback/export` power the **Ops & Evals** dashboard, live category overrides/mutes (recomputing reports with `reconciliation.ok == True` without mutating cached LLM classifications), and anonymized eval-case exports (`newsletter-agent feedback --export`).
 
 ### The hard set
 

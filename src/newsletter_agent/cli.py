@@ -122,7 +122,12 @@ def command_search(args) -> int:
 def command_ui(args) -> int:
     from .server import run_ui_command
 
-    return run_ui_command(demo=args.demo, port=args.port, open_browser=not args.no_open)
+    return run_ui_command(
+        demo=args.demo,
+        port=args.port,
+        open_browser=not args.no_open,
+        public_demo=args.public_demo,
+    )
 
 
 def command_brief(args) -> int:
@@ -235,6 +240,8 @@ def build_parser() -> argparse.ArgumentParser:
     ui = commands.add_parser("ui", help="Launch the local React Agent Workbench (127.0.0.1 only)")
     ui.add_argument("--demo", action="store_true",
                     help="Run with the synthetic mailbox and offline tool-calling agent (no accounts needed)")
+    ui.add_argument("--public-demo", action="store_true",
+                    help="Bind 0.0.0.0/$PORT with per-IP rate limiting for hosted demos (requires --demo)")
     ui.add_argument("--port", type=int, default=8765, help="Localhost port (default: 8765)")
     ui.add_argument("--no-open", action="store_true", help="Do not open the browser automatically")
     ui.set_defaults(handler=command_ui)

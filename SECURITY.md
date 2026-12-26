@@ -15,9 +15,9 @@ Things worth reporting:
 - Email bodies, tokens, keys, or unsubscribe URLs written to disk, search tables, or logs
 - Prompt-injection paths that let email text cause actions beyond a misleading summary
 - HTML report, briefing, or React workbench escaping problems, such as script injection from email text
-- Local workbench (`newsletter-agent ui`) security bypasses (Host/DNS rebinding, CSRF/Origin, approval bypass, or static path traversal)
+- Local workbench (`newsletter-agent ui`) security bypasses (Host/DNS rebinding, CSRF/Origin, approval bypass, rate-limit bypass in `--public-demo`, or static path traversal)
 - Any path to Gmail write access
 
 ## Design safeguards
 
-The Gmail scope is read-only. The model has no Gmail tools, and email text is treated as untrusted. Local files are owner-only, and HTML output uses a strict Content-Security-Policy. The opt-in local workbench (`newsletter-agent ui`) binds strictly to `127.0.0.1`, validates `Host`, `Origin`, and JSON `Content-Type`, serves its UI under a strict CSP, and enforces inline approval before any Gmail summarization call. See [docs/privacy.md](docs/privacy.md).
+The Gmail scope is read-only. The model has no Gmail tools, and email text is treated as untrusted. Local files are owner-only, and HTML output uses a strict Content-Security-Policy. The opt-in local workbench (`newsletter-agent ui`) binds strictly to `127.0.0.1`, validates `Host`, `Origin`, and JSON `Content-Type`, serves its UI under a strict CSP, enforces per-turn agent budgets and deterministic output verification, and requires inline approval before any Gmail summarization call. The opt-in `--public-demo` flag physically refuses to start unless `--demo` (synthetic mailbox only) is also set and adds per-IP sliding-window rate limiting. Weekly security CI (`.github/workflows/security.yml`) runs `ruff --select S`, `pip-audit`, and `npm audit`. See [docs/privacy.md](docs/privacy.md) and [docs/operations.md](docs/operations.md).

@@ -515,7 +515,10 @@ def notify(message: str, title: str = "Newsletter briefing"):
         import shutil
 
         if shutil.which("notify-send"):
-            subprocess.run(["notify-send", title, message], capture_output=True, timeout=15, check=False)
+            subprocess.run(  # noqa: S603
+                ["notify-send", title, message],  # noqa: S607  # Fixed binary, shell=False, text via argv
+                capture_output=True, timeout=15, check=False,
+            )
         return
     if sys.platform != "darwin":
         return
@@ -527,7 +530,10 @@ def notify(message: str, title: str = "Newsletter briefing"):
         "-e",
         "end run",
     ]
-    subprocess.run(["osascript", *script, message, title], capture_output=True, timeout=15, check=False)
+    subprocess.run(  # noqa: S603
+        ["osascript", *script, message, title],  # noqa: S607  # Fixed binary, shell=False, text via argv
+        capture_output=True, timeout=15, check=False,
+    )
 
 
 def describe_briefing(briefing: dict) -> str:

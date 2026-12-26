@@ -1,0 +1,121 @@
+{
+  "generated_at": "2026-12-26T19:57:37+00:00",
+  "embedder": "offline-ngram-v1 (384-d float32)",
+  "queries_per_mode": 15,
+  "scales": [
+    {
+      "documents": 100,
+      "db_size_kb": 412.0,
+      "db_size_mb": 0.402,
+      "index_seconds": 0.083,
+      "index_docs_per_sec": 1202.4,
+      "query_latency_ms": {
+        "lexical": {
+          "p50_ms": 0.4,
+          "p95_ms": 1.07,
+          "max_ms": 1.07
+        },
+        "vector": {
+          "p50_ms": 4.84,
+          "p95_ms": 5.2,
+          "max_ms": 5.2
+        },
+        "hybrid": {
+          "p50_ms": 5.15,
+          "p95_ms": 6.07,
+          "max_ms": 6.07
+        }
+      },
+      "projected_costs": {
+        "first_scan_classification": {
+          "estimated_tokens": 33800,
+          "estimated_usd": 0.01898
+        },
+        "cached_rerun": {
+          "estimated_tokens": 1560,
+          "estimated_usd": 0.000876
+        },
+        "optional_openai_embeddings": {
+          "estimated_tokens": 1350,
+          "estimated_usd": 2.7e-05
+        }
+      }
+    },
+    {
+      "documents": 1000,
+      "db_size_kb": 3024.0,
+      "db_size_mb": 2.953,
+      "index_seconds": 0.919,
+      "index_docs_per_sec": 1088.5,
+      "query_latency_ms": {
+        "lexical": {
+          "p50_ms": 1.13,
+          "p95_ms": 3.77,
+          "max_ms": 3.77
+        },
+        "vector": {
+          "p50_ms": 58.94,
+          "p95_ms": 63.93,
+          "max_ms": 63.93
+        },
+        "hybrid": {
+          "p50_ms": 62.02,
+          "p95_ms": 66.26,
+          "max_ms": 66.26
+        }
+      },
+      "projected_costs": {
+        "first_scan_classification": {
+          "estimated_tokens": 338000,
+          "estimated_usd": 0.1898
+        },
+        "cached_rerun": {
+          "estimated_tokens": 16640,
+          "estimated_usd": 0.009344
+        },
+        "optional_openai_embeddings": {
+          "estimated_tokens": 13500,
+          "estimated_usd": 0.00027
+        }
+      }
+    },
+    {
+      "documents": 5000,
+      "db_size_kb": 14516.0,
+      "db_size_mb": 14.176,
+      "index_seconds": 8.158,
+      "index_docs_per_sec": 612.9,
+      "query_latency_ms": {
+        "lexical": {
+          "p50_ms": 5.42,
+          "p95_ms": 15.58,
+          "max_ms": 15.58
+        },
+        "vector": {
+          "p50_ms": 359.02,
+          "p95_ms": 390.53,
+          "max_ms": 390.53
+        },
+        "hybrid": {
+          "p50_ms": 395.67,
+          "p95_ms": 465.23,
+          "max_ms": 465.23
+        }
+      },
+      "projected_costs": {
+        "first_scan_classification": {
+          "estimated_tokens": 1690000,
+          "estimated_usd": 0.949
+        },
+        "cached_rerun": {
+          "estimated_tokens": 84240,
+          "estimated_usd": 0.047304
+        },
+        "optional_openai_embeddings": {
+          "estimated_tokens": 67500,
+          "estimated_usd": 0.00135
+        }
+      }
+    }
+  ]
+}
